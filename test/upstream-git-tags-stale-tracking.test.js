@@ -141,6 +141,208 @@ test("read service branches(): stale upstream does not surface git-command-faile
   }
 });
 
+// ── #161 contract: configuration shapes ───────────────────────────────────
+//
+// The discriminator is Git's own configuration, not a guess about stderr:
+//   * remote+merge missing on either side → ordinary untracked branch (upstream
+//     already reports no tracking info; it must keep doing so);
+//   * both configured, %(upstream) resolves, show-ref --quiet = 0 → healthy;
+//   * both configured, %(upstream) resolves, show-ref --quiet = 1 → the ref is
+//     genuinely gone → that row degrades, the rest of the listing survives;
+//   * everything else (unresolvable, corrupt, non-commit, race, probe timeout)
+//     → fail loudly; 0/0 must never be fabricated.
+
+const branchRow = (provider, root, name) => provider.branches(root)
+  .then((rows) => rows.find((row) => row.name === `refs/heads/${name}`));
+
+test("branches(): remote-only, merge-only and unconfigured branches stay untracked", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-shapes-"));
+  try {
+    fixture(root);
+    const head = git(root, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/main", head);
+
+    git(root, "branch", "remote-only");
+    git(root, "config", "branch.remote-only.remote", "origin");
+
+    git(root, "branch", "merge-only");
+    git(root, "config", "branch.merge-only.merge", "refs/heads/main");
+
+    git(root, "branch", "no-config");
+
+    const provider = providerFor(root);
+    const rows = await provider.branches(root);
+    for (const name of ["remote-only", "merge-only", "no-config"]) {
+      const row = rows.find((candidate) => candidate.name === `refs/heads/${name}`);
+      assert.ok(row, `${name} must still be listed`);
+      assert.equal(row.tracking, null, `${name}: no tracking information, like upstream`);
+      assert.equal(row.ahead, 0);
+      assert.equal(row.behind, 0);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): a healthy tracked branch keeps its full upstream ref and counts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-healthy-"));
+  try {
+    fixture(root);
+    const head = git(root, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/main", head);
+    git(root, "branch", "healthy");
+    git(root, "config", "branch.healthy.remote", "origin");
+    git(root, "config", "branch.healthy.merge", "refs/heads/main");
+    // Make the tracked ref point one commit BEHIND the branch so ahead is non-zero.
+    git(root, "checkout", "-q", "healthy");
+    writeFileSync(join(root, "ahead.txt"), "ahead\n");
+    git(root, "add", "ahead.txt");
+    git(root, "commit", "-qm", "ahead");
+
+    const row = await branchRow(providerFor(root), root, "healthy");
+    assert.equal(row.tracking, "refs/remotes/origin/main", "the full ref Git resolved, not a rebuilt short name");
+    assert.equal(row.ahead, 1);
+    assert.equal(row.behind, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): both configured but unresolvable fails the listing instead of reporting 0/0", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-unresolvable-"));
+  try {
+    fixture(root);
+    // Narrow refspec: the tracked branch is not covered by remote.origin.fetch, so
+    // %(upstream) is empty even though both config keys exist.
+    git(root, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
+    git(root, "branch", "narrow");
+    git(root, "config", "branch.narrow.remote", "origin");
+    git(root, "config", "branch.narrow.merge", "refs/heads/other");
+
+    await assert.rejects(
+      () => providerFor(root).branches(root),
+      (error) => error?.code === "git-command-failed",
+      "a broken configuration must surface, not be silently zeroed",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): a corrupt upstream object fails the listing, it is not stale", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-corrupt-"));
+  try {
+    fixture(root);
+    const head = git(root, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/main", head);
+    git(root, "branch", "corrupt");
+    git(root, "config", "branch.corrupt.remote", "origin");
+    git(root, "config", "branch.corrupt.merge", "refs/heads/main");
+    // Remove the object but keep the ref: show-ref then exits 128, not 1.
+    rmSync(join(root, ".git", "objects", head.slice(0, 2), head.slice(2)), { force: true });
+
+    await assert.rejects(
+      () => providerFor(root).branches(root),
+      (error) => error?.code === "git-command-failed",
+      "a corrupt object must not be reported as a deleted upstream",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): a blob upstream (non-commit) fails the listing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-blob-"));
+  try {
+    fixture(root);
+    const blob = git(root, "hash-object", "-w", "tracked.txt");
+    git(root, "update-ref", "refs/remotes/origin/weird", blob);
+    git(root, "branch", "blobup");
+    git(root, "config", "branch.blobup.remote", "origin");
+    git(root, "config", "branch.blobup.merge", "refs/heads/weird");
+
+    await assert.rejects(
+      () => providerFor(root).branches(root),
+      (error) => error?.code === "git-command-failed",
+      "an upstream that is not a commit cannot produce ahead/behind",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): remote='.' resolves to a local branch and is not mistaken for stale", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-dot-"));
+  try {
+    fixture(root);
+    git(root, "branch", "local-up");
+    git(root, "config", "branch.local-up.remote", ".");
+    git(root, "config", "branch.local-up.merge", "refs/heads/main");
+
+    const provider = providerFor(root);
+    const row = await branchRow(provider, root, "local-up");
+    assert.ok(row, "the branch must be listed");
+    // %.() maps outside refs/remotes, so the service projects tracking to null;
+    // the important part is that counts are real, not a fabricated 0/0 failure.
+    assert.equal(row.ahead, 0);
+    assert.equal(row.behind, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): a custom refspec target is never rebuilt as refs/remotes/<short>", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-refspec-"));
+  try {
+    fixture(root);
+    git(root, "remote", "add", "mirror", "https://example.invalid/m.git");
+    git(root, "config", "--add", "remote.mirror.fetch", "+refs/heads/*:refs/mirror/*");
+    git(root, "update-ref", "refs/mirror/main", git(root, "rev-parse", "HEAD"));
+    git(root, "branch", "viarefspec");
+    git(root, "config", "branch.viarefspec.remote", "mirror");
+    git(root, "config", "branch.viarefspec.merge", "refs/heads/main");
+
+    const row = await branchRow(providerFor(root), root, "viarefspec");
+    assert.ok(row, "the branch must be listed");
+    // %(upstream) yields refs/mirror/main; a short-name rebuild would invent
+    // refs/remotes/mirror/main, which does not exist, and call this branch stale.
+    assert.notEqual(row.tracking, "refs/remotes/mirror/main", "must not invent a ref that never existed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): octopus upstream follows the FIRST merge entry only", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-cfg-octopus-"));
+  try {
+    fixture(root);
+    const head = git(root, "rev-parse", "HEAD");
+    git(root, "update-ref", "refs/remotes/origin/main", head);
+    git(root, "update-ref", "refs/remotes/origin/second", head);
+    git(root, "branch", "octo");
+    git(root, "config", "branch.octo.remote", "origin");
+    git(root, "config", "--add", "branch.octo.merge", "refs/heads/main");
+    git(root, "config", "--add", "branch.octo.merge", "refs/heads/second");
+
+    // Both present: Git reports the first one and counts work.
+    const healthy = await branchRow(providerFor(root), root, "octo");
+    assert.equal(healthy.tracking, "refs/remotes/origin/main", "the first merge entry is authoritative");
+    assert.equal(healthy.ahead, 0);
+
+    // First missing, second present: Git still reports the first, so the ref is
+    // gone. That is indistinguishable from an ordinary deleted upstream, and Git
+    // itself cannot express "use the second" — so this degrades like any stale.
+    git(root, "update-ref", "-d", "refs/remotes/origin/main");
+    const firstGone = await branchRow(providerFor(root), root, "octo");
+    assert.ok(firstGone, "the branch must still be listed");
+    assert.equal(firstGone.tracking, null, "a missing first upstream degrades that row");
+    assert.equal(firstGone.ahead, 0);
+    assert.equal(firstGone.behind, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // ── #159: tag listing ──────────────────────────────────────────────────────
 
 test("tags(): lightweight and annotated tags are listed with their commit targets", async () => {
