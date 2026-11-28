@@ -208,22 +208,39 @@ test("branches(): a healthy tracked branch keeps its full upstream ref and count
   }
 });
 
-test("branches(): both configured but unresolvable fails the listing instead of reporting 0/0", async () => {
+test("branches(): an unmappable upstream keeps the listing and shows no tracking info", async () => {
   const root = mkdtempSync(join(tmpdir(), "git-cfg-unresolvable-"));
   try {
     fixture(root);
     // Narrow refspec: the tracked branch is not covered by remote.origin.fetch, so
-    // %(upstream) is empty even though both config keys exist.
+    // %(upstream) is empty even though both config keys exist. Per the agreed
+    // contract this is a display-level absence, NOT a listing failure: upstream
+    // already reports such branches without tracking information and the list must
+    // keep working. Covers C5 (narrow refspec), C7 (remote without fetch refspec)
+    // and C9 (unknown remote) in one shape each.
     git(root, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main");
     git(root, "branch", "narrow");
     git(root, "config", "branch.narrow.remote", "origin");
     git(root, "config", "branch.narrow.merge", "refs/heads/other");
 
-    await assert.rejects(
-      () => providerFor(root).branches(root),
-      (error) => error?.code === "git-command-failed",
-      "a broken configuration must surface, not be silently zeroed",
-    );
+    git(root, "remote", "add", "bare", "https://example.invalid/b.git");
+    git(root, "config", "--unset-all", "remote.bare.fetch");
+    git(root, "branch", "nofetch");
+    git(root, "config", "branch.nofetch.remote", "bare");
+    git(root, "config", "branch.nofetch.merge", "refs/heads/main");
+
+    git(root, "branch", "ghost");
+    git(root, "config", "branch.ghost.remote", "ghostremote");
+    git(root, "config", "branch.ghost.merge", "refs/heads/main");
+
+    const rows = await providerFor(root).branches(root);
+    for (const name of ["narrow", "nofetch", "ghost"]) {
+      const row = rows.find((candidate) => candidate.name === `refs/heads/${name}`);
+      assert.ok(row, `${name} must still be listed`);
+      assert.equal(row.tracking, null, `${name}: unmappable upstream shows no tracking, like upstream`);
+      assert.equal(row.ahead, 0, `${name}: no fabricated counts`);
+      assert.equal(row.behind, 0);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
