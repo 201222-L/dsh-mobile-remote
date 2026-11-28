@@ -66,10 +66,10 @@ class FakeRequest extends EventEmitter {
 	pause() {}
 }
 
-function createHarness({ liveSession = undefined, agents, agentPresets, skills, skillsThrow = false } = {}) {
+function createHarness({ liveSession = undefined, agents, agentPresets, skills, sessionsGet } = {}) {
 	const routes = [];
 	const provided = new Map([
-		["sessions", { get: () => liveSession }],
+		["sessions", { get: typeof sessionsGet === "function" ? sessionsGet : () => liveSession }],
 		["sessionQuery", { readSession: async () => ({ events: [] }) }],
 	]);
 	if (agents !== undefined) provided.set("agents", agents);
@@ -93,7 +93,6 @@ function createHarness({ liveSession = undefined, agents, agentPresets, skills, 
 		route: routes.find((route) => route.path === "/m/api").handler,
 		logger,
 		clean() { dispose?.(); },
-		_setSkillsThrow: skillsThrow,
 	};
 }
 
@@ -170,6 +169,7 @@ test("GET /api/skills: a missing skills service degrades to 200 + unavailable", 
 		assert.equal(status, 200, "a missing catalog must not be a 5xx");
 		assert.deepEqual(body.skills, []);
 		assert.equal(body.unavailable, true);
+		assert.equal(body.reason, "skills-service-unavailable");
 	} finally {
 		harness.clean();
 	}
@@ -185,8 +185,11 @@ test("GET /api/skills: a throwing service degrades and logs, without leaking the
 		assert.equal(status, 200);
 		assert.deepEqual(body.skills, []);
 		assert.equal(body.unavailable, true);
+		assert.equal(body.reason, "list-failed");
 		assert.equal(JSON.stringify(body).includes("/private/path"), false, "error text must not reach the client");
-		assert.ok(harness.logger.warnings.some((line) => line.includes("skills list unavailable")), "the failure must be observable in logs");
+		const logged = harness.logger.warnings.join("\n");
+		assert.ok(logged.includes("skills list unavailable"), "the failure must be observable in logs");
+		assert.equal(logged.includes("/private/path"), false, "the log line must not carry the raw error text either");
 	} finally {
 		harness.clean();
 	}
@@ -235,4 +238,164 @@ test("GET /api/skills: an unknown session is 404, consistent with /commands", as
 	} finally {
 		harness.clean();
 	}
+});
+
+// ── dynamic cwd ────────────────────────────────────────────────────────────
+
+test("GET /api/skills: the catalog follows the session's current cwd on every call", async () => {
+  const seen = [];
+  let cwd = "/workspace/before";
+  const harness = createHarness({
+    agents: { get: () => ({ session: { header: { get cwd() { return cwd; } } } }) },
+    skills: { async list(options) { seen.push(options.cwd); return []; } },
+  });
+  try {
+    await callSkills(harness.route);
+    cwd = "/workspace/after";
+    await callSkills(harness.route);
+    assert.deepEqual(seen, ["/workspace/before", "/workspace/after"], "the cwd must be re-read, never cached at startup");
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: an unresolvable session cwd degrades instead of falling back to a wrong directory", async () => {
+  const seen = [];
+  const harness = createHarness({
+    // A live agent with no header.cwd and no sessions fallback: the endpoint must
+    // not substitute process.cwd() or the first workspace root.
+    agents: { get: () => ({ session: { header: {} } }) },
+    skills: { async list(options) { seen.push(options.cwd); return []; } },
+  });
+  try {
+    const { status, body } = await callSkills(harness.route);
+    assert.equal(status, 200);
+    assert.deepEqual(body.skills, []);
+    assert.equal(body.unavailable, true);
+    assert.equal(body.reason, "session-cwd-missing");
+    assert.deepEqual(seen, [], "no directory must be listed at all");
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: session cwd comes from the sessions snapshot when the agent has none", async () => {
+  const seen = [];
+  const harness = createHarness({
+    agents: { get: () => ({ session: { header: {} } }) },
+    sessionsGet: () => ({ header: { cwd: "/workspace/from-snapshot" } }),
+    skills: { async list(options) { seen.push(options.cwd); return []; } },
+  });
+  try {
+    await callSkills(harness.route);
+    assert.deepEqual(seen, ["/workspace/from-snapshot"]);
+  } finally {
+    harness.clean();
+  }
+});
+
+// ── scoped registry failures must not silently fall back ───────────────────
+
+test("GET /api/skills: a throwing agent-preset scope fails closed, it does not fall back to the global catalog", async () => {
+  let globalListed = false;
+  const harness = createHarness({
+    agents: { get: () => agentFor() },
+    agentPresets: { serviceFor() { throw new Error("scope exploded /private/path"); } },
+    skills: { async list() { globalListed = true; return [{ name: "global", description: "", invocation: { userInvocable: true } }]; } },
+  });
+  try {
+    const { status, body } = await callSkills(harness.route);
+    assert.equal(status, 200);
+    assert.deepEqual(body.skills, [], "listing the global catalog here would show the wrong skill set");
+    assert.equal(body.unavailable, true);
+    assert.equal(body.reason, "scoped-registry-failed");
+    assert.equal(globalListed, false, "the global service must not be consulted after a scope failure");
+    assert.equal(JSON.stringify(body).includes("/private/path"), false, "the scope error text must not leak");
+  } finally {
+    harness.clean();
+  }
+});
+
+// ── privacy / response shape ───────────────────────────────────────────────
+
+test("GET /api/skills: the full response carries only the four allowed skill fields", async () => {
+  const harness = createHarness({
+    agents: { get: () => agentFor() },
+    skills: {
+      async list() {
+        return [{
+          name: "leaky", description: "d", whenToUse: "w",
+          invocation: { userInvocable: true, modelInvocable: true },
+          path: "/abs/skill/path", body: "secret body", resources: ["/abs/res"],
+          source: "project", metadata: { owner: "someone" },
+        }];
+      },
+    },
+  });
+  try {
+    const { body } = await callSkills(harness.route);
+    assert.deepEqual(Object.keys(body).sort(), ["ok", "skills"]);
+    assert.deepEqual(Object.keys(body.skills[0]).sort(), ["description", "modelInvocable", "name", "whenToUse"]);
+    const raw = JSON.stringify(body);
+    for (const forbidden of ["/abs/skill/path", "secret body", "/abs/res", "someone"]) {
+      assert.equal(raw.includes(forbidden), false, `response must not contain ${forbidden}`);
+    }
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: requires the mobile token like every other endpoint", async () => {
+  const harness = createHarness({ agents: { get: () => agentFor() }, skills: { async list() { return []; } } });
+  try {
+    const req = new FakeRequest("/m/api/skills?sessionId=session-1", "GET");
+    req.headers = { host: "127.0.0.1", "content-type": "application/json" }; // no token
+    const res = new FakeResponse();
+    const finished = new Promise((resolve) => res.once("finish", resolve));
+    harness.route(req, res);
+    await finished;
+    assert.equal(res.statusCode, 401, "an unauthenticated caller must not receive the catalog");
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: HEAD is allowed alongside GET (registered read-only)", async () => {
+  const harness = createHarness({ agents: { get: () => agentFor() }, skills: { async list() { return []; } } });
+  try {
+    const { status } = await callSkills(harness.route, { method: "HEAD" });
+    assert.equal(status, 200);
+  } finally {
+    harness.clean();
+  }
+});
+
+// ── old-host / dormant paths ───────────────────────────────────────────────
+
+test("GET /api/skills: an old host without agentPresets still serves the process-wide catalog", async () => {
+  const harness = createHarness({
+    agents: { get: () => agentFor() },
+    skills: { async list() { return [{ name: "legacy-ok", description: "", invocation: { userInvocable: true } }]; } },
+  });
+  try {
+    const { status, body } = await callSkills(harness.route);
+    assert.equal(status, 200);
+    assert.deepEqual(body.skills.map((skill) => skill.name), ["legacy-ok"], "no agentPresets service is not an error");
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: a live agent resolved through no dormant path is read directly", async () => {
+  const seen = [];
+  const harness = createHarness({
+    agents: { get: (id) => (id === "session-1" ? agentFor(id) : undefined) },
+    skills: { async list(options) { seen.push(options.scope?.sessionId ?? null); return []; } },
+  });
+  try {
+    await callSkills(harness.route);
+    assert.deepEqual(seen, ["session-1"], "the live agent must be passed as the listing scope");
+  } finally {
+    harness.clean();
+  }
 });

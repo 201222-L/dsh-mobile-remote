@@ -200,3 +200,78 @@ test("tags(): the capability flag follows whether the provider implements refs()
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ── #159 boundaries: truncation at the 5000 cap ────────────────────────────
+//
+// Exercised through a synthetic provider: creating 5001 real tags costs 5001 Git
+// subprocesses, and the cap is service-level logic over the provider's rows.
+function tagRow(index) {
+  const oid = (index + 1).toString(16).padStart(40, "0");
+  return { name: `refs/tags/v${index}`, shortName: `v${index}`, kind: "tag", oid, commitOid: oid, annotated: false };
+}
+
+async function tagsFromRows(root, rows) {
+  const provider = {
+    async repositoryRoot() { return root; },
+    async refs() { return rows; },
+  };
+  const service = serviceFor(root, provider);
+  const repository = await service.repositoryForSession("s");
+  return service.tags("s", repository.repositoryId);
+}
+
+test("tags(): 4999 and 5000 tags are complete, 5001 is capped and flagged", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-tags-cap-"));
+  try {
+    fixture(root);
+    for (const [count, expectTruncated] of [[4999, false], [5000, false], [5001, true]]) {
+      const rows = Array.from({ length: count }, (_, index) => tagRow(index));
+      const result = await tagsFromRows(root, rows);
+      assert.equal(result.tags.length, Math.min(count, 5000), `${count} tags → ${Math.min(count, 5000)} returned`);
+      assert.equal(result.truncated, expectTruncated, `${count} tags → truncated=${expectTruncated}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tags(): rows that are not tags, not under refs/tags, or lack an oid are skipped", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-tags-filter-"));
+  try {
+    fixture(root);
+    const oid = "a".repeat(40);
+    const result = await tagsFromRows(root, [
+      { name: "refs/tags/keep", shortName: "keep", kind: "tag", oid, commitOid: oid },
+      { name: "refs/heads/branch", shortName: "branch", kind: "localBranch", oid, commitOid: oid },
+      { name: "refs/tags/notagkind", shortName: "notagkind", kind: "localBranch", oid, commitOid: oid },
+      { name: "refs/tags/", shortName: "", kind: "tag", oid, commitOid: oid },
+      { name: "refs/tags/badoid", shortName: "badoid", kind: "tag", oid: "zzz", commitOid: null },
+      { name: "refs/tags/nul\0name", shortName: "nul\0name", kind: "tag", oid, commitOid: oid },
+      null,
+    ]);
+    assert.deepEqual(result.tags.map((tag) => tag.shortName), ["keep"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("tags(): a tag pointing at a non-commit object is kept with an explicit hint", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-tags-noncommit-"));
+  try {
+    fixture(root);
+    // A blob target: Git allows tagging any object, and it has no commit to peel to.
+    const blob = git(root, "hash-object", "-w", "tracked.txt");
+    git(root, "tag", "blob-tag", blob);
+
+    const service = serviceFor(root, providerFor(root));
+    const repository = await service.repositoryForSession("s");
+    const result = await service.tags("s", repository.repositoryId);
+    const blobTag = result.tags.find((tag) => tag.shortName === "blob-tag");
+    assert.ok(blobTag, "a non-commit tag must still be listed");
+    assert.equal(blobTag.targetOid, null, "there is no commit target to peel to");
+    assert.equal(blobTag.peeled, false);
+    assert.equal(blobTag.hint, "non-commit-target", "the client must be told why the target is missing");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
