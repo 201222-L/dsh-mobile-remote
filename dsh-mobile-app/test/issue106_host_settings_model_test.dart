@@ -116,6 +116,23 @@ void main() {
       expect(field.isOverridden, isTrue);
     });
 
+    test('secret 状态缺失/非布尔 → 整项丢弃（不得默认成未设置）', () {
+      for (final raw in [null, '', 1, 'false']) {
+        final field = <String, dynamic>{
+          'ns': 'web-search-deepseek',
+          'keyPath': 'apiKey',
+          'title': 'API 密钥',
+          'kind': 'secret',
+          'secretSet': raw,
+        };
+        expect(
+          HostSettingField.fromJson(field),
+          isNull,
+          reason: 'secretSet=$raw 不可信，必须丢弃而不是渲染成未设置',
+        );
+      }
+    });
+
     test('secret 只保留 set 状态：无值、无默认、无来源', () {
       final view = HostSettingsView.fromJson(_body(namespaces: [
         _namespace(fields: [

@@ -115,6 +115,10 @@ class HostSettingField {
 
     final rawKind = (json['valueKind'] as String?)?.trim() ?? '';
     final valueKind = kind == 'secret' ? '' : rawKind;
+    // secret 状态必须显式可信布尔：缺失/非 bool 不得默认成 false（那会误报“未设置”）。
+    // 形状不合法整项丢弃（fail-closed），与宿主只发可信状态的契约一致。
+    final rawSecretSet = json['secretSet'];
+    if (kind == 'secret' && rawSecretSet is! bool) return null;
     return HostSettingField(
       ns: ns,
       keyPath: keyPath,
@@ -122,7 +126,7 @@ class HostSettingField {
       titleEn: (json['titleEn'] as String?)?.trim() ?? '',
       groupId: (json['groupId'] as String?)?.trim() ?? '',
       kind: kind,
-      secretSet: json['secretSet'] == true,
+      secretSet: rawSecretSet == true,
       valueText: kind == 'secret' ? '' : (json['valueText'] as String? ?? ''),
       valueKind: valueKind,
       boolValue: kind == 'secret' ? null : json['boolValue'] as bool?,

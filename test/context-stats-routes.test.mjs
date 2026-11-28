@@ -245,9 +245,9 @@ test("会话不存在 404；缺 sessionId 400；方法不符拒绝", async () =>
 	h.clean();
 });
 
-// ── 审查 P2（task-44）：已知 0 占用 vs 未知，**端点级**（非 App mock）──
+// ── 行为兼容（fork v3.3.1 契约）：used>0 才给 percent，0 占用按 fork 既有语义不显示百分比 ──
 
-test("percent：projectedTokens=0 优先于非零 pressureTokens → 0%", async () => {
+test("fork 契约：projectedTokens=0 优先于非零 pressureTokens，但 used=0 不给 percent", async () => {
 	const h = createHarness({
 		wireValues: {
 			contextPressure: { pressureTokens: 8000, projectedTokens: 0, contextWindow: 128000 },
@@ -258,16 +258,27 @@ test("percent：projectedTokens=0 优先于非零 pressureTokens → 0%", async 
 	assert.equal(status, 200);
 	assert.equal(body.pressure.projectedTokens, 0);
 	assert.equal(body.pressure.pressureTokens, 8000);
-	assert.equal(body.pressure.percent, 0, "已知 0 占用是有效值，必须 0%（不是未知、也不取 pressure）");
+	assert.equal(body.pressure.percent, undefined, "与 fork 一致：used=0 不显示百分比（不回退 pressureTokens）");
 });
 
-test("percent：pressureTokens=0 且无 projected → 0%", async () => {
+test("fork 契约：pressureTokens=0 且无 projected → 不给 percent", async () => {
 	const h = createHarness({
 		wireValues: { contextPressure: { pressureTokens: 0, contextWindow: 128000 } },
 	});
 	const { body } = await call(h.route);
 	h.clean();
-	assert.equal(body.pressure.percent, 0, "pressure 为 0 也应是 0%");
+	assert.equal(body.pressure.percent, undefined, "与 fork 一致：0 占用不给 percent");
+});
+
+test("fork 契约：used>0 且 window 有效 → 正常给 percent（正常显示不被安全修复破坏）", async () => {
+	const h = createHarness({
+		wireValues: {
+			contextPressure: { pressureTokens: 24000, projectedTokens: 32000, contextWindow: 128000 },
+		},
+	});
+	const { body } = await call(h.route);
+	h.clean();
+	assert.equal(body.pressure.percent, 25, "projected 优先：32000/128000=25%");
 });
 
 test("percent：缺 contextWindow → 不给 percent（不伪造 0）", async () => {

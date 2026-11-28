@@ -1111,6 +1111,48 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('可观察：迟到 onSnapshot 确实发生且带标记值，但不得写回聊天页', (
+    tester,
+  ) async {
+    // 证明 A→B→A 负例不是被 dispose/timeout 假阴性：用独立 sheet 的 spy
+    // 断言请求真的发出、gate 放行后 onSnapshot 确实被调用并收到标记值。
+    final gate = Completer<void>();
+    final backend = _Backend()
+      ..statsGates.addAll([Completer<void>()..complete(), gate])
+      ..statsResponses.addAll([
+        _statsMissingToken(2400, 10),
+        _statsMissingToken(6400, 11), // 80% 标记值
+      ]);
+    var callbackCount = 0;
+    ContextStatsSnapshot? lastSnapshot;
+    final store = await _pumpSheet(
+      tester,
+      backend,
+      onSnapshot: (snapshot) {
+        callbackCount += 1;
+        lastSnapshot = snapshot;
+      },
+    );
+    await tester.pumpAndSettle();
+    final before = callbackCount;
+
+    store.injectFrame({
+      'type': 'session/event',
+      'sessionId': _session,
+      'event': {'seq': 5, 'type': 'turn/end', 'data': {'turn': 1}},
+    });
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(backend.statsCalls, greaterThanOrEqualTo(2), reason: '刷新请求必须真的发出');
+    expect(callbackCount, before, reason: 'gate 未放行前不得回调');
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(callbackCount, greaterThan(before), reason: 'onSnapshot 必须真实发生');
+    expect(lastSnapshot, isNotNull);
+    expect(lastSnapshot!.pressure?.percent, 80, reason: 'spy 必须收到标记值，证明迟到请求真的完成');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('P2：切会话后旧占用不残留（_usage 与 _contextStats 同时清空）', (
     tester,
   ) async {

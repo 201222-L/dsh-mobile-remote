@@ -1144,3 +1144,102 @@ test("真实 toJSON：纯 lazy 自环 → schema-unprovable，不静默跳过", 
 	assert.equal(findNs(body, "agent-default-model").complete, false);
 	assert.equal(findNs(body, "agent-default-model").reason, "schema-unprovable");
 });
+
+// ── reviewer/task-52：真实共享 ref 与 lazy 多路径 P1 回归 ────────────────────
+
+test("P1 共享 ref：unlisted 与 provider 指向同一 union secret 节点，两种字段顺序都不得明文", () => {
+	const marker = "SYNTH-SHARED-SECRET";
+	for (const order of ["unlisted-first", "provider-first"]) {
+		const shared = Schemastery.union([
+			Schemastery.string(),
+			Schemastery.string().role("secret"),
+		]);
+		const dict = order === "unlisted-first"
+			? { unlisted: shared, provider: shared }
+			: { provider: shared, unlisted: shared };
+		const schema = Schemastery.object(dict).toJSON();
+		// 夹具自检：两条路径必须是同一数字 ref（真正共享节点）。
+		const root = schema.refs[schema.uid];
+		assert.equal(typeof root.dict.unlisted, "number");
+		assert.equal(root.dict.unlisted, root.dict.provider, "夹具必须共享同一 ref");
+		const body = view([row({
+			ns: "agent-default-model",
+			schema,
+			value: { unlisted: marker, provider: marker },
+			secrets: [{ path: ["provider"], set: true }],
+		})]);
+		assert.equal(JSON.stringify(body).includes(marker), false, `${order} 不得明文`);
+	}
+});
+
+test("P1 lazy 多路径：providers=dict(lazy(object{displayName secret})) 不得明文（含 round-trip）", () => {
+	const marker = "SYNTH-LAZY-SECRET";
+	const profile = Schemastery.object({
+		displayName: Schemastery.string().role("secret"),
+		defaultContextWindow: Schemastery.number(),
+	}).default(undefined);
+	const schema = JSON.parse(JSON.stringify(Schemastery.object({
+		providers: Schemastery.dict(Schemastery.lazy(() => profile)),
+	}).toJSON()));
+	const body = view([row({
+		ns: "llm-pi-ai",
+		schema,
+		value: { providers: { "custom-route": { displayName: marker, defaultContextWindow: 8000 } } },
+		// 动态键名由白名单 fixtures 固定为 providers.*，这里的 custom-route 仅合成。
+		secrets: [{ path: ["providers", "*", "displayName"], set: true }],
+	})]);
+	assert.equal(JSON.stringify(body).includes(marker), false, "lazy 内层 secret 不得明文");
+});
+
+test("P1 预算：共享 DAG 指数展开时原子 fail-closed（不挂死、不回显）", () => {
+	const marker = "SYNTH-DAG-SECRET";
+	const refs = {};
+	for (let i = 0; i < 25; i += 1) {
+		refs[i] = i === 24
+			? { type: "string", meta: {} }
+			: { type: "union", meta: {}, list: [i + 1, i + 1] };
+	}
+	const started = Date.now();
+	const body = view([row({
+		ns: "agent-default-model",
+		schema: { uid: 0, refs },
+		value: { provider: marker },
+	})]);
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(JSON.stringify(body).includes(marker), false, "超预算不得回显");
+	assert.equal(ns.complete, false);
+	assert.match(ns.reason, /schema-budget-exceeded|schema-unprovable/);
+	assert.ok(Date.now() - started < 5000, "预算必须在有限时间内拦截指数 DAG");
+});
+
+test("行为兼容：secret 状态非布尔（''/null）不得冒充未设置", () => {
+	const schema = Schemastery.object({ apiKey: Schemastery.string().role("secret") }).toJSON();
+	for (const set of ["", null, 1]) {
+		const body = view([row({
+			ns: "web-search-deepseek",
+			schema,
+			value: {},
+			secrets: [{ path: ["apiKey"], set }],
+		})]);
+		const ns = findNs(body, "web-search-deepseek");
+		const f = fieldOf(body, "web-search-deepseek", "apiKey");
+		assert.ok(f === undefined || ns.complete === false, `set=${String(set)} 不得输出可信未设置状态`);
+	}
+});
+
+test("行为兼容：重复 namespace 的 schema/值源不一致时整域拒绝，不泄露", () => {
+	const marker = "SYNTH-DUP-SECRET";
+	const mk = (max) => envelope({
+		1: { type: "number", meta: { min: 0, max } },
+		2: { type: "object", meta: {}, dict: { maxTokens: 1 } },
+	}, 2);
+	const rows = [
+		row({ ns: "web-search-deepseek", schema: mk(10), value: { maxTokens: 5 } }),
+		row({ ns: "web-search-deepseek", schema: mk(20), value: { maxTokens: marker } }),
+	];
+	const body = view(rows);
+	assert.equal(JSON.stringify(body).includes(marker), false);
+	const ns = findNs(body, "web-search-deepseek");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+});
