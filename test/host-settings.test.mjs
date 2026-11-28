@@ -1303,6 +1303,77 @@ test("重复 ns 完全一致（含 secrets/base/user）：保持 fork 原样取�
 	assert.equal(f.secretSet, true);
 });
 
+// ── task-53/54：结构精确比较（无拼接碰撞、UTF-8 预算、顺序敏感、缺项不掩盖） ───
+
+const dupSchema = () => Schemastery.object({ provider: Schemastery.string() }).toJSON();
+const dupRow = (base, schema) => row({
+	ns: "agent-default-model",
+	schema,
+	value: { provider: "A" },
+	base,
+	user: {},
+	secrets: [],
+});
+
+test("task-54 RED 转绿：base 分隔符碰撞两种行序都拒绝，显示不随行序翻转", () => {
+	const schema = dupSchema();
+	const a = dupRow({ provider: "A,s:z:s:B" }, schema);
+	const b = dupRow({ provider: "A", z: "B" }, schema);
+	for (const rows of [[a, b], [b, a]]) {
+		const body = view(rows);
+		const ns = findNs(body, "agent-default-model");
+		assert.equal(ns.complete, false, "不同 base 不得判定一致");
+		assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+		assert.equal(ns.fields.length, 0);
+	}
+});
+
+test("task-53 顺序敏感：同内容不同 key 插入序按保守冲突拒绝", () => {
+	const schema = dupSchema();
+	const a = dupRow({ provider: "A", z: "B" }, schema);
+	const b = dupRow({ z: "B", provider: "A" }, schema);
+	const ns = findNs(view([a, b]), "agent-default-model");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+});
+
+test("task-54 RED 转绿：超长 key 的 null 不被吞，重复行仍拒绝", () => {
+	const schema = dupSchema();
+	const k1 = "a".repeat(65537), k2 = "b".repeat(65537);
+	const ns = findNs(view([dupRow({ [k1]: "X" }, schema), dupRow({ [k2]: "X" }, schema)]), "agent-default-model");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+});
+
+test("task-54 RED 转绿：非 ASCII 按 UTF-8 字节预算（24000 汉字 > 65536 字节）拒绝", () => {
+	const schema = dupSchema();
+	const wide = "漢".repeat(24000); // UTF-8 = 72000 bytes, UTF-16 length = 24000
+	const ns = findNs(view([dupRow({ provider: wide }, schema), dupRow({ provider: wide }, schema)]), "agent-default-model");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+});
+
+test("task-53：重复冲突 + strictRead 缺项不得被 continue 掩盖", () => {
+	const schema = dupSchema();
+	const rows = [dupRow({ provider: "A" }, schema), dupRow({ provider: "B" }, schema)];
+	const body = view(rows, {
+		readSection: () => ({ ok: true, value: undefined }),
+	});
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, false, "冲突域即使 reader 缺项也必须失败");
+	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+});
+
+test("task-53 正常对照：同序一致重复行与正常单行保持 fork 展示", () => {
+	const schema = dupSchema();
+	const dup = findNs(view([dupRow({ provider: "A" }, schema), dupRow({ provider: "A" }, schema)]), "agent-default-model");
+	assert.equal(dup.complete, true);
+	assert.ok(fieldOf(view([dupRow({ provider: "A" }, schema), dupRow({ provider: "A" }, schema)]), "agent-default-model", "provider"));
+	const single = findNs(view([dupRow({ provider: "A" }, schema)]), "agent-default-model");
+	assert.equal(single.complete, true);
+	assert.equal(fieldOf(view([dupRow({ provider: "A" }, schema)]), "agent-default-model", "provider").valueText, "A");
+});
+
 test("同一行 secrets 内重复 sidecar 路径冲突：整域拒绝，不静默择一", () => {
 	const r = row({
 		ns: "web-search-deepseek",
