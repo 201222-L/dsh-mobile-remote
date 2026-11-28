@@ -1243,3 +1243,79 @@ test("行为兼容：重复 namespace 的 schema/值源不一致时整域拒绝�
 	assert.equal(ns.complete, false);
 	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
 });
+
+// ── reviewer-2 task-44 rev16 P2：重复 namespace 的 secrets/base/user 冲突 ─────
+
+const secretSchema = () => Schemastery.object({
+	apiKey: Schemastery.string().role("secret"),
+}).toJSON();
+const secretRow = (set, extra = {}) => row({
+	ns: "web-search-deepseek",
+	schema: secretSchema(),
+	value: {},
+	secrets: [{ path: ["apiKey"], set }],
+	...extra,
+});
+
+test("重复 ns secrets=true/false 冲突：两种行序都整域拒绝，状态不随行序翻转", () => {
+	for (const rows of [
+		[secretRow(true), secretRow(false)],
+		[secretRow(false), secretRow(true)],
+	]) {
+		const body = view(rows);
+		const ns = findNs(body, "web-search-deepseek");
+		assert.equal(ns.complete, false, "冲突输入不得给 complete=true");
+		assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+		assert.equal(ns.fields.length, 0, "不得输出任何密钥状态");
+	}
+});
+
+test("重复 ns base/user 冲突：两种行序都整域拒绝", () => {
+	const baseA = secretRow(true, { base: { apiKey: "A" } });
+	const baseB = secretRow(true, { base: { apiKey: "B" } });
+	const userA = secretRow(true, { user: { apiKey: "A" } });
+	const userB = secretRow(true, { user: { apiKey: "B" } });
+	for (const rows of [[baseA, baseB], [baseB, baseA], [userA, userB], [userB, userA]]) {
+		const body = view(rows);
+		const ns = findNs(body, "web-search-deepseek");
+		assert.equal(ns.complete, false);
+		assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+	}
+});
+
+test("重复 ns 完全一致（含 secrets/base/user）：保持 fork 原样取首行，正常展示", () => {
+	// 真实 describe 的重复行共享同一 schema 对象/namespace 配置；这里固定同一 schema。
+	const schema = secretSchema();
+	const mkRow = () => row({
+		ns: "web-search-deepseek",
+		schema,
+		value: {},
+		base: {},
+		user: {},
+		secrets: [{ path: ["apiKey"], set: true }],
+	});
+	const body = view([mkRow(), mkRow()]);
+	const ns = findNs(body, "web-search-deepseek");
+	assert.equal(ns.complete, true, "完全一致的同名行不应影响正常展示");
+	const f = fieldOf(body, "web-search-deepseek", "apiKey");
+	assert.ok(f, "正常密钥状态字段仍应存在");
+	assert.equal(f.kind, "secret");
+	assert.equal(f.secretSet, true);
+});
+
+test("同一行 secrets 内重复 sidecar 路径冲突：整域拒绝，不静默择一", () => {
+	const r = row({
+		ns: "web-search-deepseek",
+		schema: secretSchema(),
+		value: {},
+		secrets: [
+			{ path: ["apiKey"], set: true },
+			{ path: ["apiKey"], set: false },
+		],
+	});
+	const body = view([r]);
+	const ns = findNs(body, "web-search-deepseek");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "duplicate-secret-path-conflict");
+	assert.equal(ns.fields.length, 0, "重复冲突的 secret 路径不得输出任一状态");
+});

@@ -1034,6 +1034,48 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('P2：pop 动画期间旧 sheet 的迟到回调不得写回（可观察请求已发出）', (
+    tester,
+  ) async {
+    // 首屏 30% 正常；sheet 刷新被 gate 扣住；切会话让 sheet 自身 maybePop()，
+    // 在 pop 动画尚未结束时放行旧请求（80% 标记）。守卫必须拦住写回。
+    final sheetGate = Completer<void>();
+    final backend = _Backend()
+      ..statsGates.addAll([Completer<void>()..complete(), sheetGate])
+      ..statsResponses.addAll([
+        _statsMissingToken(2400, 10),
+        _statsMissingToken(6400, 11), // 80% 标记
+      ]);
+    final store = await _pumpChat(tester, backend);
+    final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
+    expect(find.descendant(of: visual, matching: find.text('30%')), findsOneWidget);
+
+    await _openSheet(tester);
+    final beforeSwitch = backend.statsCalls;
+    expect(beforeSwitch, greaterThanOrEqualTo(2), reason: 'sheet 打开必须真的发出刷新请求');
+
+    // 切到 B：ContextStatsSheet._onStoreChanged 会 maybePop()；只 pump 一帧，
+    // 保持 pop 动画进行中（sheet 仍 mounted）。
+    store.sessionId = 'session-B';
+    store.sessions = [
+      ...store.sessions,
+      Session(id: 'session-B', title: 'B', cwd: null, createdAt: 2),
+    ];
+    store.notifyListeners();
+    await tester.pump();
+
+    // pop 期间放行旧 sheet 的迟到响应。
+    sheetGate.complete();
+    await tester.pump(const Duration(milliseconds: 100)); // 动画中，不 pumpAndSettle
+    expect(
+      find.descendant(of: visual, matching: find.text('80%')),
+      findsNothing,
+      reason: 'pop 期间旧 sheet 回调不得把标记值写回聊天页',
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('P2：已知 0 占用显示 0%（不是「上下文 --」）', (tester) async {
     final backend = _Backend();
     backend.statsResponses.addAll([
