@@ -1148,6 +1148,12 @@ class _ChatScreenState extends State<ChatScreen> {
   ContextStatsSnapshot? _contextStats;
   bool _contextStatsUnsupported = false;
   int _contextStatsRequest = 0;
+
+  /// 上下文抽屉的**独立世代**：每次打开自增。
+  ///
+  /// 只比较会话 id 不够（A→B→A 会重新相等、pop 动画期间 sheet 仍存活），
+  /// 世代能让"旧 sheet 的迟到回调"永久失效。
+  int _contextSheetGeneration = 0;
   bool _usageLoaded = false;
   int _usageVersion = 0;
 
@@ -1280,6 +1286,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _contextStats = null;
       _contextStatsUnsupported = false;
       _contextStatsRequest += 1;
+      _contextSheetGeneration += 1; // 旧 sheet 回调立即失效
       // `/usage` 也是按会话的数据：换会话后旧值不得参与圆环回退，
       // 否则旧会话的 pressureTokens 会冒充新会话的占用。
       _usage = {};
@@ -1340,6 +1347,7 @@ class _ChatScreenState extends State<ChatScreen> {
       _contextStats = null;
       _contextStatsUnsupported = false;
       _contextStatsRequest += 1;
+      _contextSheetGeneration += 1;
       // issue #123：identity 只含 turn/callId，跨会话可能撞名 → 换会话必须清空
       // （同一会话内的 reset/compaction 不清，交给存在性过滤）。
       _groupUserExpanded.clear();
@@ -7695,6 +7703,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void _openContextStats() {
     final sid = _mySessionId ?? widget.store.sessionId;
     if (sid == null || sid.isEmpty) return;
+    final sheetGeneration = ++_contextSheetGeneration;
     showContextStatsSheet(
       context,
       api: _api,
@@ -7708,8 +7717,15 @@ class _ChatScreenState extends State<ChatScreen> {
         // issue #185 审查 P2：抽屉回调必须校验会话与世代。
         // 抽屉可能比一次会话切换活得更久（切换发生在抽屉打开期间），
         // 迟到的回调不得把旧会话快照写进新会话。
+        // 三重校验（审查 P2）：
+        //   1. 世代：被更新的 sheet 打开过 → 本回调永久失效（覆盖 A→B→A）；
+        //   2. store 当前会话：不依赖 _mySessionId 是否已同步（覆盖 pop 动画期间
+        //      与 _mySessionId 尚未更新的窗口）；
+        //   3. 绑定会话：抽屉自己绑的 sid。
         if (!mounted) return;
-        if ((_mySessionId ?? widget.store.sessionId) != sid) return;
+        if (sheetGeneration != _contextSheetGeneration) return;
+        if (widget.store.sessionId != sid) return;
+        if (_mySessionId != sid) return;
         setState(() => _contextStats = snapshot);
       },
     );

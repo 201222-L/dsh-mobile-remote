@@ -244,3 +244,63 @@ test("会话不存在 404；缺 sessionId 400；方法不符拒绝", async () =>
 	assert.equal((await call(h.route, "/m/api/context-stats?sessionId=s-158", "POST")).status, 405);
 	h.clean();
 });
+
+// ── 审查 P2（task-44）：已知 0 占用 vs 未知，**端点级**（非 App mock）──
+
+test("percent：projectedTokens=0 优先于非零 pressureTokens → 0%", async () => {
+	const h = createHarness({
+		wireValues: {
+			contextPressure: { pressureTokens: 8000, projectedTokens: 0, contextWindow: 128000 },
+		},
+	});
+	const { status, body } = await call(h.route);
+	h.clean();
+	assert.equal(status, 200);
+	assert.equal(body.pressure.projectedTokens, 0);
+	assert.equal(body.pressure.pressureTokens, 8000);
+	assert.equal(body.pressure.percent, 0, "已知 0 占用是有效值，必须 0%（不是未知、也不取 pressure）");
+});
+
+test("percent：pressureTokens=0 且无 projected → 0%", async () => {
+	const h = createHarness({
+		wireValues: { contextPressure: { pressureTokens: 0, contextWindow: 128000 } },
+	});
+	const { body } = await call(h.route);
+	h.clean();
+	assert.equal(body.pressure.percent, 0, "pressure 为 0 也应是 0%");
+});
+
+test("percent：缺 contextWindow → 不给 percent（不伪造 0）", async () => {
+	for (const pressure of [
+		{ pressureTokens: 0 },
+		{ pressureTokens: 0, projectedTokens: 0 },
+		{ pressureTokens: 1000 },
+	]) {
+		const h = createHarness({ wireValues: { contextPressure: pressure } });
+		const { body } = await call(h.route);
+		h.clean();
+		assert.equal(body.pressure?.percent, undefined, `缺 window 不得给 percent：${JSON.stringify(pressure)}`);
+	}
+});
+
+test("percent：contextWindow 非法（0/负数/非整数）→ 不给 percent（不伪造 0）", async () => {
+	for (const window of [0, -1, -128000, 1.5, Number.NaN, "128000"]) {
+		const h = createHarness({
+			wireValues: { contextPressure: { pressureTokens: 0, projectedTokens: 0, contextWindow: window } },
+		});
+		const { body } = await call(h.route);
+		h.clean();
+		assert.equal(
+			body.pressure?.percent,
+			undefined,
+			`window=${String(window)} 非法时不得给 percent`,
+		);
+	}
+});
+
+test("percent：pressure 整块缺失 → 无 pressure 字段（无 percent）", async () => {
+	const h = createHarness({ wireValues: {} });
+	const { body } = await call(h.route);
+	h.clean();
+	assert.equal(body.pressure, undefined);
+});

@@ -14,6 +14,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import Schemastery from "@deepseek-ai/schemastery";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,10 +55,20 @@ const modelSchema = () => envelope({
 	5: { type: "string", meta: {} },
 	6: { type: "dict", meta: {}, inner: 5 },
 	// 每个 route profile
+	// 真实 llm-pi-ai profile 含 defaultContextWindow（白名单第 2 项）；
+	// 夹具必须声明它，否则新校验会（正确地）判 path-not-declared。
+	10: { type: "number", meta: {} },
 	7: {
 		type: "object",
 		meta: {},
-		dict: { displayName: 1, apiKey: 2, baseURL: 3, apiKeyEnv: 4, headers: 6 },
+		dict: {
+			displayName: 1,
+			apiKey: 2,
+			baseURL: 3,
+			apiKeyEnv: 4,
+			headers: 6,
+			defaultContextWindow: 10,
+		},
 	},
 	// providers（volatile dict）
 	8: { type: "dict", meta: {}, inner: 7 },
@@ -206,7 +217,8 @@ test("secret 字段只显示 set 状态，永不带值/长度/前缀", () => {
 			1: { type: "string", meta: { role: "secret" } },
 			2: { type: "string", meta: {} },
 			3: { type: "number", meta: { step: 1 } },
-			4: { type: "object", meta: {}, dict: { apiKey: 1, model: 2, maxUses: 3 } },
+			4: { type: "object", meta: {}, dict: { apiKey: 1, model: 2, maxUses: 3, maxTokens: 5 } },
+			5: { type: "number", meta: { step: 1 } },
 		}, 4),
 		value: { model: "deepseek-v4-flash", maxUses: 5 },
 		secrets: [{ path: ["apiKey"], set: true }],
@@ -228,7 +240,10 @@ test("secret 未设置：set:false 如实给出（不得渲染成「关闭」以
 		ns: "web-search-deepseek",
 		schema: envelope({
 			1: { type: "string", meta: { role: "secret" } },
-			2: { type: "object", meta: {}, dict: { apiKey: 1 } },
+			2: { type: "object", meta: {}, dict: { apiKey: 1, model: 3, maxUses: 4, maxTokens: 5 } },
+			3: { type: "string", meta: {} },
+			4: { type: "number", meta: {} },
+			5: { type: "number", meta: {} },
 		}, 2),
 		value: {},
 		secrets: [{ path: ["apiKey"], set: false }],
@@ -915,4 +930,217 @@ test("端点：不写日志、不回显原始行（值里带路径时 fail-close
 	assert.equal(body.complete, false);
 	assert.equal(raw.includes("auth-token"), false, "绝对路径不得进入响应");
 	assert.equal(raw.includes("/home/mark"), false);
+});
+
+// ── task-46 rev5 P0：schema 图遍历与 secret 并集 ────────────────────────────
+
+const env = (refs, root) => ({ uid: root, refs });
+
+test("P0-1/2：union 与 intersect 的 secret 分支（两种顺序）都不得明文", () => {
+	const orders = { "先普通后secret": [1, 2], "先secret后普通": [2, 1] };
+	for (const kind of ["union", "intersect"]) {
+		for (const [label, list] of Object.entries(orders)) {
+			const schema = env({
+				1: { type: "string", meta: {} },
+				2: { type: "string", meta: { role: "secret" } },
+				3: { type: kind, meta: {}, list },
+				4: { type: "object", meta: {}, dict: { provider: 3 } },
+			}, 4);
+			const body = view([row({
+				ns: "agent-default-model",
+				schema,
+				value: { provider: "hunter2-plaintext" },
+				secrets: [{ path: ["provider"], set: true }],
+			})]);
+			const ns = findNs(body, "agent-default-model");
+			assert.equal(
+				JSON.stringify(body).includes("hunter2-plaintext"), false,
+				`${kind} ${label} 不得明文`,
+			);
+			if (ns.complete) {
+				const f = ns.fields.find((x) => x.keyPath === "provider");
+				assert.ok(f === undefined || f.kind === "secret", `${kind} ${label} 不得是普通值`);
+			}
+		}
+	}
+});
+
+test("P0-3/4：环（含纯自环）必须 schema-unprovable，不静默跳过", () => {
+	const selfCycle = env({
+		1: { type: "object", meta: {}, dict: { provider: 2 } },
+		2: { type: "lazy", meta: {}, inner: 1 },
+	}, 1);
+	const b1 = view([row({ ns: "agent-default-model", schema: selfCycle, value: { provider: "x" } })]);
+	assert.equal(findNs(b1, "agent-default-model").complete, false, "纯自环必须不可证明");
+	assert.equal(findNs(b1, "agent-default-model").reason, "schema-unprovable");
+
+	const cycleViaUnion = env({
+		1: { type: "union", meta: {}, list: [2, 3] },
+		2: { type: "lazy", meta: {}, inner: 1 },
+		3: { type: "string", meta: { role: "secret" } },
+		4: { type: "object", meta: {}, dict: { provider: 1 } },
+	}, 4);
+	const b2 = view([row({
+		ns: "agent-default-model",
+		schema: cycleViaUnion,
+		value: { provider: "hunter2-cycle" },
+		secrets: [{ path: ["provider"], set: true }],
+	})]);
+	assert.equal(JSON.stringify(b2).includes("hunter2-cycle"), false, "环场景不得明文");
+});
+
+test("P0-5：同路径两个内联对象 union 分支不得碰撞", () => {
+	const schema = env({
+		4: {
+			type: "object", meta: {},
+			dict: {
+				provider: {
+					type: "union", meta: {},
+					list: [
+						{ type: "string", meta: {} },
+						{ type: "string", meta: { role: "secret" } },
+					],
+				},
+			},
+		},
+	}, 4);
+	const body = view([row({
+		ns: "agent-default-model",
+		schema,
+		value: { provider: "hunter2-inline" },
+		secrets: [{ path: ["provider"], set: true }],
+	})]);
+	assert.equal(JSON.stringify(body).includes("hunter2-inline"), false,
+		"内联 union 的 secret 分支不得被跳过");
+});
+
+test("P0-6/7：合法 envelope + 空 dict（含通配）不得投影未声明字段", () => {
+	const emptyObject = env({ 0: { type: "object", meta: { default: {} }, dict: {} } }, 0);
+	const b1 = view([row({
+		ns: "agent-default-model", schema: emptyObject, value: { provider: "Zx9Qw8Er7Ty6" },
+	})]);
+	assert.equal(b1.namespaces[0].complete, true, "空 schema 本身可解析");
+	assert.deepEqual(b1.namespaces[0].fields, [], "未声明路径不得投影");
+	assert.equal(JSON.stringify(b1).includes("Zx9Qw8Er7Ty6"), false, "不得明文");
+
+	const emptyInner = env({
+		1: { type: "object", meta: {}, dict: {} },
+		2: { type: "dict", meta: {}, inner: 1 },
+		3: { type: "object", meta: {}, dict: { providers: 2 } },
+	}, 3);
+	const b2 = view([row({
+		ns: "llm-pi-ai", schema: emptyInner,
+		value: { providers: { r1: { displayName: "S3cr3tName" } } },
+	})]);
+	assert.equal(JSON.stringify(b2).includes("S3cr3tName"), false, "通配内层未声明不得明文");
+});
+
+test("P0-8：值里含 schema 未声明的 key → 该 key 不投影", () => {
+	const schema = env({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { model: 1 } },
+	}, 2);
+	const body = view([row({
+		ns: "web-search-deepseek", schema,
+		value: { model: "deepseek-v4-flash", maxTokens: 4096 },
+	})]);
+	assert.deepEqual(body.namespaces[0].fields.map((f) => f.keyPath), ["model"],
+		"只投影 schema 声明的路径");
+	assert.equal(JSON.stringify(body).includes("4096"), false);
+});
+
+test("P0-15：同一 ref 既在祖先链又在 union 分支（菱形）→ 不可证明", () => {
+	const schema = env({
+		1: { type: "union", meta: {}, list: [2, 3] },
+		2: { type: "object", meta: {}, dict: { provider: 1 } },
+		3: { type: "string", meta: {} },
+		4: { type: "object", meta: {}, dict: { v: 1 } },
+	}, 4);
+	const body = view([row({ ns: "agent-default-model", schema, value: { v: "x" } })]);
+	assert.equal(findNs(body, "agent-default-model").complete, false, "菱形环必须不可证明");
+});
+
+test("P1-B：三层（value/base/default）与字典键中的嵌入凭据一律不原样响应", () => {
+	const embedded = ["route-sk-live-abc123", "x sk-abcdefgh", "prefix ghp_abcdefgh", "a AKIAIOSFODNN7"];
+	const mk = () => env({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { provider: 1 } },
+	}, 2);
+	for (const text of embedded) {
+		for (const layer of ["value", "base"]) {
+			const r = layer === "value"
+				? row({ ns: "agent-default-model", schema: mk(), value: { provider: text } })
+				: row({ ns: "agent-default-model", schema: mk(), value: { provider: "ok" }, base: { provider: text } });
+			assert.equal(JSON.stringify(view([r])).includes(text), false, `${layer} 层不得回显 ${text}`);
+		}
+		const d = view([row({
+			ns: "agent-default-model",
+			schema: env({ 1: { type: "string", meta: { default: text } }, 2: { type: "object", meta: {}, dict: { provider: 1 } } }, 2),
+			value: { provider: "ok" },
+		})]);
+		assert.equal(JSON.stringify(d).includes(text), false, `默认值层不得回显 ${text}`);
+
+		const k = view([row({
+			ns: "llm-pi-ai",
+			schema: env({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict: { displayName: 1 } }, 3: { type: "dict", meta: {}, inner: 2 }, 4: { type: "object", meta: {}, dict: { providers: 3 } } }, 4),
+			value: { providers: { [text]: { displayName: "X" } } },
+		})]);
+		assert.equal(JSON.stringify(k).includes(text), false, `字典键不得回显 ${text}`);
+	}
+});
+
+// ── 真实 schemastery.toJSON() 正反例（不是手写合成 envelope） ────────────────
+
+test("真实 toJSON：union 含 secret 分支 → kind=secret，绝不回显", () => {
+	const schema = Schemastery.object({
+		provider: Schemastery.union([
+			Schemastery.string(),
+			Schemastery.string().role("secret"),
+		]),
+	}).toJSON();
+	const marker = "HUNTER2-REAL-UNION";
+	const body = view([row({
+		ns: "agent-default-model",
+		schema,
+		value: { provider: marker },
+		secrets: [{ path: ["provider"], set: true }],
+	})]);
+	assert.equal(JSON.stringify(body).includes(marker), false, "真实 union secret 分支不得明文");
+	const field = findNs(body, "agent-default-model").fields.find((f) => f.keyPath === "provider");
+	assert.ok(field, "真实 toJSON 声明的 provider 必须可投影");
+	assert.equal(field.kind, "secret");
+});
+
+test("真实 toJSON：普通模型对象仍可投影（不能因 fail-closed 全隐藏）", () => {
+	const schema = Schemastery.object({
+		model: Schemastery.string(),
+		maxTokens: Schemastery.number(),
+		apiKey: Schemastery.string().role("secret"),
+	}).toJSON();
+	const body = view([row({
+		ns: "web-search-deepseek",
+		schema,
+		value: { model: "deepseek-v4-flash", maxTokens: 4096 },
+		secrets: [{ path: ["apiKey"], set: true }],
+	})]);
+	const ns = findNs(body, "web-search-deepseek");
+	assert.equal(ns.complete, true);
+	// apiKey 是白名单内的 secret 槽位：只给 set 状态，不给值。
+	assert.deepEqual(ns.fields.map((f) => f.keyPath), ["model", "maxTokens", "apiKey"]);
+	const apiKey = ns.fields.find((f) => f.keyPath === "apiKey");
+	assert.equal(apiKey.kind, "secret");
+	assert.equal(apiKey.secretSet, true);
+	assert.equal(JSON.stringify(body).includes("HUNTER2"), false);
+});
+
+test("真实 toJSON：纯 lazy 自环 → schema-unprovable，不静默跳过", () => {
+	let recursive;
+	recursive = Schemastery.lazy(() => recursive);
+	const body = view([row({
+		ns: "agent-default-model",
+		schema: recursive.toJSON(),
+		value: { provider: "x" },
+	})]);
+	assert.equal(findNs(body, "agent-default-model").complete, false);
+	assert.equal(findNs(body, "agent-default-model").reason, "schema-unprovable");
 });

@@ -1062,4 +1062,81 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('P2：A→B→A 后旧 sheet 的迟到回调不得写回（sheet generation）', (
+    tester,
+  ) async {
+    // 聊天页首屏请求（index 0）正常完成显示 30%；sheet 打开时的刷新（index 1）
+    // 被 gate 扣住，A→B→A 之后才放行，响应带标记值 80%。
+    // 旧回调若只比较 _mySessionId，A→B→A 会重新相等，80% 会被写回聊天页圆环。
+    final sheetGate = Completer<void>();
+    final backend = _Backend()
+      ..statsGates.addAll([Completer<void>()..complete(), sheetGate])
+      ..statsResponses.addAll([
+        _statsMissingToken(2400, 10), // 聊天页首屏 30%
+        _statsMissingToken(6400, 11), // 旧 sheet 迟到响应 80%（标记值）
+      ]);
+    final store = await _pumpChat(tester, backend);
+    final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsOneWidget,
+      reason: '聊天页首屏应有可用占用',
+    );
+
+    // 打开 sheet（捕获 generation N），随后 A→B→A，两次切换都会递增世代。
+    await _openSheet(tester);
+    store.sessionId = 'session-B';
+    store.notifyListeners();
+    await tester.pump();
+    store.sessionId = _session; // 回到 A（_mySessionId 仍指向 A）
+    store.notifyListeners();
+    await tester.pump();
+
+    // 放行旧 sheet 的在途刷新：请求时 generation=N，回调时 generation 已变；
+    // 三重守卫必须拦住 onSnapshot，标记值 80% 不得出现在聊天页圆环。
+    sheetGate.complete();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: visual, matching: find.text('80%')),
+      findsNothing,
+      reason: 'A→B→A 后旧 sheet 的迟到回调不得写回标记值',
+    );
+    expect(
+      find.descendant(of: visual, matching: find.text('上下文 --')),
+      findsOneWidget,
+      reason: '会话切换已清空旧快照；旧回调被拦住，不应恢复 30% 或写入 80%',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2：切会话后旧占用不残留（_usage 与 _contextStats 同时清空）', (
+    tester,
+  ) async {
+    final backend = _Backend();
+    backend.statsResponses.addAll([_statsMissingToken(2400, 10)]);
+    final store = await _pumpChat(tester, backend);
+    final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
+    expect(find.descendant(of: visual, matching: find.text('30%')), findsOneWidget);
+
+    // 切到新会话（B 无数据）→ 必须显示未知，而不是 A 的 30%。
+    backend.statsGate = Completer<void>();
+    store.sessionId = 'session-B';
+    store.sessions = [
+      ...store.sessions,
+      Session(id: 'session-B', title: 'B', cwd: null, createdAt: 2),
+    ];
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(find.descendant(of: visual, matching: find.text('30%')), findsNothing,
+        reason: '旧会话占用必须清空');
+    expect(find.descendant(of: visual, matching: find.text('上下文 --')), findsOneWidget);
+    backend.statsGate?.complete();
+    backend.statsGate = null;
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }
