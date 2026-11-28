@@ -1274,6 +1274,19 @@ class _ChatScreenState extends State<ChatScreen> {
         _mySessionId != null &&
         currentSession != _mySessionId) {
       _clearImageConsentState();
+      // issue #185 审查 P2：同一 State 被复用于新会话时，必须立刻丢弃旧会话的
+      // 上下文统计快照，并递增请求世代使在途回应/抽屉回调失效。
+      // 注意本函数可能在档位未变时提前 return，所以不能只在 didChangeDependencies 做。
+      _contextStats = null;
+      _contextStatsUnsupported = false;
+      _contextStatsRequest += 1;
+      // `/usage` 也是按会话的数据：换会话后旧值不得参与圆环回退，
+      // 否则旧会话的 pressureTokens 会冒充新会话的占用。
+      _usage = {};
+      _usageLoaded = false;
+      _usageUpdatedAt = null;
+      _usageRequest += 1;
+      if (mounted) setState(() {});
     }
     if (_lastStepDisplayMode == store.stepDisplayMode &&
         _lastTurnFoldTiming == store.turnFoldTiming) {
@@ -1321,6 +1334,12 @@ class _ChatScreenState extends State<ChatScreen> {
     if (current != null && _mySessionId != null && current != _mySessionId) {
       _mySessionId = current;
       _clearImageConsentState();
+      // issue #185 审查 P2：换会话必须立刻丢弃旧会话的上下文统计快照，
+      // 否则新会话请求失败/延迟时会显示旧会话的占用与构成。
+      // 同时递增请求世代，使旧会话的在途回应与 sheet 回调一律失效。
+      _contextStats = null;
+      _contextStatsUnsupported = false;
+      _contextStatsRequest += 1;
       // issue #123：identity 只含 turn/callId，跨会话可能撞名 → 换会话必须清空
       // （同一会话内的 reset/compaction 不清，交给存在性过滤）。
       _groupUserExpanded.clear();
@@ -7686,7 +7705,12 @@ class _ChatScreenState extends State<ChatScreen> {
       fallbackCapturedAt: _usageUpdatedAt,
       initialSnapshot: _contextStats,
       onSnapshot: (snapshot) {
-        if (mounted) setState(() => _contextStats = snapshot);
+        // issue #185 审查 P2：抽屉回调必须校验会话与世代。
+        // 抽屉可能比一次会话切换活得更久（切换发生在抽屉打开期间），
+        // 迟到的回调不得把旧会话快照写进新会话。
+        if (!mounted) return;
+        if ((_mySessionId ?? widget.store.sessionId) != sid) return;
+        setState(() => _contextStats = snapshot);
       },
     );
   }

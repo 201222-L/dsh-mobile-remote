@@ -388,4 +388,42 @@ void main() {
     );
     expect(merged.snapshot.legacyFallback, isFalse);
   });
+
+  test('已知 0 占用（projected=0, window>0）→ 有效 0%，不是未知', () {
+    // 用户已明确：旧宿主缺占用才显示「上下文 --」；真实的 0 必须显示 0%。
+    final zeroByProjected = ContextPressureStats.fromJson({
+      'pressureTokens': 0,
+      'projectedTokens': 0,
+      'contextWindow': 128000,
+    });
+    expect(zeroByProjected, isNotNull);
+    expect(zeroByProjected!.effectivePercent, 0);
+
+    // 宿主直接下发 percent=0 时也必须采纳。
+    final zeroByPercent = ContextPressureStats.fromJson({
+      'pressureTokens': 0,
+      'contextWindow': 128000,
+      'percent': 0,
+    });
+    expect(zeroByPercent!.effectivePercent, 0);
+  });
+
+  test('未知占用：window 缺失/非法 或 used 缺失 → effectivePercent 为 null（显示「上下文 --」）', () {
+    expect(
+      ContextPressureStats.fromJson({'pressureTokens': 100})!.effectivePercent,
+      isNull,
+      reason: '缺 window → 未知',
+    );
+    expect(
+      ContextPressureStats.fromJson({'pressureTokens': 100, 'contextWindow': 0})!
+          .effectivePercent,
+      isNull,
+      reason: 'window=0 非法 → 未知',
+    );
+    expect(
+      ContextPressureStats.fromJson({'contextWindow': 128000})!.effectivePercent,
+      isNull,
+      reason: '缺 used → 未知',
+    );
+  });
 }

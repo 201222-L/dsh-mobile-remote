@@ -20,13 +20,14 @@ import { join } from "node:path";
 
 let apply;
 let buildHostSettingsView;
+let scrubScalar;
 let testHome;
 
 test.before(async () => {
 	testHome = await mkdtemp(join(tmpdir(), "dsh-mobile-host-settings-"));
 	process.env.HOME = testHome;
 	({ apply } = await import("../lib/index.js"));
-	({ buildHostSettingsView } = await import("../lib/host-settings.js"));
+	({ buildHostSettingsView, scrubScalar } = await import("../lib/host-settings.js"));
 });
 test.after(async () => { await rm(testHome, { recursive: true, force: true }); });
 
@@ -342,6 +343,180 @@ test("白名单字段与 secret 互为祖先/后代 → 命名空间 fail-closed
 const scalarNamespace = (path, title = "值") => ({
 	schema: envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict: { v: 1 } } }, 2),
 	entry: { path: [path], title },
+});
+
+// ── P1（task-44）：schema 不可证明安全时必须 fail-closed ────────────────────
+
+test("P1：schema 引用缺失（refs[999] 不存在）→ 命名空间 fail-closed，不输出任何值", () => {
+	// reviewer 的合成探针：dict 里引用了一个不存在的 uid。
+	const schema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { provider: 1, broken: 999 } },
+	}, 2);
+	const body = view([row({
+		ns: "agent-default-model",
+		schema,
+		value: { provider: "workbuddy" },
+		base: { provider: "workbuddy" },
+		user: {},
+	})]);
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, false, "引用缺失必须不可证明 → fail-closed");
+	assert.equal(ns.reason, "schema-unprovable");
+	assert.deepEqual(ns.fields, [], "不得输出任何白名单值");
+	assert.equal(JSON.stringify(body).includes("workbuddy"), false, "provider 值不得泄漏");
+	assert.equal(body.complete, false);
+});
+
+test("P1：未知 schema 节点形态 → fail-closed（不猜它是不是 secret）", () => {
+	const cases = [
+		["未知 type", envelope({ 1: { type: "brand-new-node", meta: {} }, 2: { type: "object", meta: {}, dict: { v: 1 } } }, 2)],
+		["缺 type", envelope({ 1: { meta: {} }, 2: { type: "object", meta: {}, dict: { v: 1 } } }, 2)],
+		["object 缺 dict", envelope({ 2: { type: "object", meta: {} } }, 2)],
+		["dict 缺 inner", envelope({ 2: { type: "dict", meta: {} } }, 2)],
+		["空 union", envelope({ 2: { type: "union", meta: {}, list: [] } }, 2)],
+		["未知 type 却带 dict", envelope({ 1: { type: "mystery", meta: {}, dict: { a: 2 } }, 2: { type: "object", meta: {}, dict: { v: 1 } } }, 2)],
+	];
+	for (const [name, schema] of cases) {
+		const body = view([row({
+			ns: "agent-default-model",
+			schema,
+			value: { provider: "workbuddy", v: "x" },
+		})]);
+		const ns = findNs(body, "agent-default-model");
+		assert.equal(ns.complete, false, `${name} 必须 fail-closed`);
+		assert.deepEqual(ns.fields, [], `${name} 不得输出字段`);
+	}
+});
+
+test("P1：遍历深度超限 → fail-closed（不因超深而静默跳过）", () => {
+	// 构造 40 层嵌套 object，超过 MAX_DEPTH(24)。
+	const refs = {};
+	const depth = 40;
+	for (let i = 0; i < depth; i += 1) {
+		refs[i + 1] = { type: "object", meta: {}, dict: { n: i + 2 } };
+	}
+	refs[depth + 1] = { type: "string", meta: {} };
+	const body = view([row({
+		ns: "agent-default-model",
+		schema: envelope(refs, 1),
+		value: { n: { n: "x" } },
+	})]);
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, false, "超深 schema 不可证明 → fail-closed");
+	assert.deepEqual(ns.fields, []);
+});
+
+test("P1：secret 在深层祖先时，整棵子树（含后代）都不返回", () => {
+	const schema = envelope({
+		1: { type: "string", meta: { role: "secret" } },
+		2: { type: "object", meta: {}, dict: { inner: 1 } },
+		3: { type: "object", meta: {}, dict: { nested: 2 } },
+		4: { type: "object", meta: {}, dict: { providers: 3 } },
+		5: { type: "dict", meta: {}, inner: 4 },
+		6: { type: "object", meta: {}, dict: { routes: 5 } },
+	}, 6);
+	const body = view([row({
+		ns: "llm-pi-ai",
+		schema,
+		value: { routes: { r: { nested: { inner: "sk-deep-ancestor" } } } },
+		base: { routes: { r: { nested: { inner: "sk-deep-base" } } } },
+		secrets: [{ path: ["routes", "r", "nested", "inner"], set: true }],
+	})]);
+	assert.equal(JSON.stringify(body).includes("sk-deep-ancestor"), false);
+	assert.equal(JSON.stringify(body).includes("sk-deep-base"), false);
+});
+
+// ── P1（task-44）：自由文本嵌入泄漏（三层 + 字典键）────────────────────────
+
+test("P1：自由文本**嵌入** URL / 绝对路径 / 连接串（非开头）→ 三层都 fail-closed", () => {
+	const embeddedCases = [
+		["gateway https://user:pw@internal:8443/v1", "value-with-url"],
+		["see https://internal.example/api for details", "value-with-url"],
+		["模型 /home/mark/.dsh/secrets", "value-with-absolute-path"],
+		["读取 ~/.ssh/id_rsa 内容", "value-with-absolute-path"],
+		["路径 C:\\Users\\mark\\token", "value-with-absolute-path"],
+		["共享 \\\\fileserver\\share\\conf", "value-with-absolute-path"],
+		["conn Server=db;User=sa;Password=hunter2", "value-with-connection-string"],
+		["Server=db;User=sa;Password=hunter2", "value-with-connection-string"],
+	];
+	for (const [text, reason] of embeddedCases) {
+		// value 层
+		const v = view([row({
+			ns: "agent-default-model",
+			schema: envelope({
+				1: { type: "string", meta: {} },
+				2: { type: "object", meta: {}, dict: { provider: 1 } },
+			}, 2),
+			value: { provider: text },
+		})]);
+		assert.equal(findNs(v, "agent-default-model").complete, false, `value 层应 fail-closed：${text}`);
+		assert.equal(findNs(v, "agent-default-model").reason, reason, `原因码：${text}`);
+		assert.equal(JSON.stringify(v).includes(text), false, `不得回显：${text}`);
+
+		// base 层（组合默认）
+		const b = view([row({
+			ns: "agent-default-model",
+			schema: envelope({
+				1: { type: "string", meta: {} },
+				2: { type: "object", meta: {}, dict: { provider: 1 } },
+			}, 2),
+			value: { provider: "workbuddy" },
+			base: { provider: text },
+		})]);
+		assert.equal(findNs(b, "agent-default-model").complete, false, `base 层应 fail-closed：${text}`);
+		assert.equal(JSON.stringify(b).includes(text), false, `base 层不得回显：${text}`);
+
+		// schema 默认值层
+		const d = view([row({
+			ns: "agent-default-model",
+			schema: envelope({
+				1: { type: "string", meta: { default: text } },
+				2: { type: "object", meta: {}, dict: { provider: 1 } },
+			}, 2),
+			value: { provider: "workbuddy" },
+		})]);
+		assert.equal(findNs(d, "agent-default-model").complete, false, `默认值层应 fail-closed：${text}`);
+		assert.equal(JSON.stringify(d).includes(text), false, `默认值层不得回显：${text}`);
+	}
+});
+
+test("P1：字典键本身是 URL / 路径 / 连接串 → fail-closed（键也过擦除器）", () => {
+	const keyCases = [
+		"https://evil.internal/v1",
+		"/home/mark/.ssh",
+		"Server=db;User=sa",
+	];
+	for (const key of keyCases) {
+		const body = view([row({
+			ns: "llm-pi-ai",
+			schema: envelope({
+				1: { type: "string", meta: {} },
+				2: { type: "object", meta: {}, dict: { displayName: 1 } },
+				3: { type: "dict", meta: {}, inner: 2 },
+				4: { type: "object", meta: {}, dict: { providers: 3 } },
+			}, 4),
+			value: { providers: { [key]: { displayName: "X" } } },
+		})]);
+		const ns = findNs(body, "llm-pi-ai");
+		assert.equal(ns.complete, false, `键 ${key} 必须 fail-closed`);
+		assert.equal(JSON.stringify(body).includes(key), false, `键 ${key} 不得回显`);
+	}
+});
+
+test("P1 正例：合法普通模型名 / 路由名 / 预设名不被误伤", () => {
+	const legit = [
+		"deepseek-v4-flash", "deepseek-v4.1-flash", "gpt-6-astra", "gpt-5.6-luna",
+		"opencode-go", "workbuddy", "workspace-write", "danger-full-access",
+		"read-only", "max", "standard", "cordis",
+	];
+	for (const name of legit) {
+		const r = scrubScalar(name);
+		assert.equal(r.ok, true, `合法标识不应被拒：${name}（${r.reason ?? ""}）`);
+		assert.equal(r.text, name);
+	}
+	// 相对路径形态 `a/b`（非绝对）也不应被误判。
+	assert.equal(scrubScalar("provider/model").ok, true);
 });
 
 test("绝对路径 / URL / 连接串 / 凭据值 → 该命名空间 fail-closed 且不回显原文", () => {

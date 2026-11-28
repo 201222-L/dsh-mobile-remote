@@ -984,4 +984,82 @@ void main() {
     expect(find.textContaining('旧版 /usage'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('P2：A→B 切会话立即清空旧快照，迟到回应不得写回（世代隔离）', (
+    tester,
+  ) async {
+    final backend = _Backend();
+    backend.statsResponses.addAll([
+      _statsMissingToken(2400, 10), // A 会话 30%
+    ]);
+    final store = await _pumpChat(tester, backend);
+    final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsOneWidget,
+      reason: 'A 会话应有可用占用',
+    );
+
+    // 切到 B 会话：旧快照必须立刻丢弃（不显示 A 的 30%）。
+    backend.statsGate = Completer<void>();
+    store.sessionId = 'session-B';
+    store.sessions = [
+      ...store.sessions,
+      Session(id: 'session-B', title: 'B', cwd: null, createdAt: 2),
+    ];
+    store.notifyListeners();
+    await tester.pump();
+
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsNothing,
+      reason: '切换后不得继续显示 A 会话的占用',
+    );
+    expect(
+      find.descendant(of: visual, matching: find.text('上下文 --')),
+      findsOneWidget,
+      reason: 'B 会话尚未取到数据 → 显示未知（不是 A 的值）',
+    );
+
+    // 放行在途请求：即使 B 的响应迟到，也不得把 A 的数据带回来。
+    backend.statsGate?.complete();
+    backend.statsGate = null;
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsNothing,
+      reason: '迟到回应不得写回旧会话占用',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2：已知 0 占用显示 0%（不是「上下文 --」）', (tester) async {
+    final backend = _Backend();
+    backend.statsResponses.addAll([
+      {
+        'ok': true,
+        'sessionId': _session,
+        'pressure': {
+          'pressureTokens': 0,
+          'projectedTokens': 0,
+          'contextWindow': 128000,
+          'percent': 0,
+        },
+        'asOfSeq': 3,
+      },
+    ]);
+    await _pumpChat(tester, backend);
+    final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
+    expect(
+      find.descendant(of: visual, matching: find.text('0%')),
+      findsOneWidget,
+      reason: '真实合法的零占用必须显示 0%',
+    );
+    expect(
+      find.descendant(of: visual, matching: find.text('上下文 --')),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+  });
 }

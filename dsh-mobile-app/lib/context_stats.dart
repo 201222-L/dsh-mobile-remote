@@ -35,7 +35,9 @@ class ContextPressureStats {
     if (percent != null) return percent!.clamp(0, 100);
     final used = usedTokens;
     final window = contextWindow;
-    if (used == null || window == null || window <= 0 || used <= 0) return null;
+    // 已知的 0 占用是有效值 → 0%；只有 used 缺失或 window 非法才是「未知」(null)。
+    // 用户已明确：旧宿主缺占用显示「上下文 --」，但不能把真实的 0 也当未知。
+    if (used == null || window == null || window <= 0) return null;
     return ((used / window) * 100).round().clamp(0, 100);
   }
 
