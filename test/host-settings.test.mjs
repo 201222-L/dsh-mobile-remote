@@ -1525,6 +1525,89 @@ test("task-56 正常值不退化：自定义 provider/model/route 与 secret 状
 	assert.equal(fieldOf(body, "agent-default-model", "model").valueText, "custom-model-2026");
 });
 
+// ── 队长差分回归：无关插件大行不得连坐白名单域；异常定位隔离 ──────────────────
+
+const unrelatedRow = (payloadBytes = 70000) => row({
+	ns: "synthetic-unrelated-plugin",
+	schema: envelope({ 3: { type: "object", meta: {}, dict: {} } }, 3),
+	value: { description: "x".repeat(payloadBytes) },
+	base: {}, user: {}, secrets: [],
+});
+
+test("回归：无关大插件行不消耗白名单预算，正常 provider 仍显示（fork 行为）", () => {
+	const schema = Schemastery.object({ provider: Schemastery.string() }).toJSON();
+	const normal = row({ ns: "agent-default-model", schema,
+		value: { provider: "synthetic-provider" }, base: {}, user: {}, secrets: [] });
+	const body = viewDetached([normal, unrelatedRow(70000)]);
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, true);
+	assert.equal(fieldOf(body, "agent-default-model", "provider").valueText, "synthetic-provider");
+});
+
+test("回归：多个无关正常插件行不连坐目标域", () => {
+	const schema = Schemastery.object({ provider: Schemastery.string() }).toJSON();
+	const normal = row({ ns: "agent-default-model", schema,
+		value: { provider: "custom-provider" }, base: {}, user: {}, secrets: [] });
+	const others = [
+		unrelatedRow(60000),
+		row({ ns: "other-plugin-a", schema: envelope({ 1: { type: "string", meta: {} } }, 1), value: { a: "z".repeat(60000) }, base: {}, user: {}, secrets: [] }),
+		row({ ns: "other-plugin-b", schema: envelope({ 1: { type: "string", meta: {} } }, 1), value: { b: "q".repeat(60000) }, base: {}, user: {}, secrets: [] }),
+	];
+	const ns = findNs(viewDetached([normal, ...others]), "agent-default-model");
+	assert.equal(ns.complete, true);
+	assert.equal(fieldOf(viewDetached([normal, ...others]), "agent-default-model", "provider").valueText, "custom-provider");
+});
+
+test("回归：已定位白名单域的快照异常只影响该域，不连坐其它正常域", () => {
+	const schema = Schemastery.object({ provider: Schemastery.string() }).toJSON();
+	const good = row({ ns: "agent-default-model", schema,
+		value: { provider: "ok-provider" }, base: {}, user: {}, secrets: [] });
+	const bad = row({ ns: "web-search-deepseek", schema: secretSchema(),
+		value: {}, base: { provider: "漢".repeat(30000) }, user: {}, secrets: [] });
+	const body = viewDetached([good, bad]);
+	const goodNs = findNs(body, "agent-default-model");
+	const badNs = findNs(body, "web-search-deepseek");
+	assert.equal(goodNs.complete, true, "无关目标域异常不得影响正常域");
+	assert.equal(fieldOf(body, "agent-default-model", "provider").valueText, "ok-provider");
+	assert.equal(badNs.complete, false, "异常目标域自身必须失败");
+});
+
+test("回归：无法安全读取 ns 的行固定失败，不执行 getter", () => {
+	let reads = 0;
+	const schema = secretSchema();
+	const bad = row({ ns: "web-search-deepseek", schema, value: {}, base: {}, user: {}, secrets: [] });
+	Object.defineProperty(bad, "ns", { enumerable: true, configurable: true, get() { reads += 1; return "web-search-deepseek"; } });
+	const body = viewDetached([bad, secretRow56()]);
+	assert.equal(reads, 0, "ns getter 不得被调用");
+	assert.equal(body.complete, false);
+});
+
+test("回归：revoked array Proxy 被固定拒绝，不抛未捕获异常", () => {
+	const { proxy, revoke } = Proxy.revocable([], {});
+	revoke();
+	const body = buildHostSettingsView({
+		settings: { describe: () => proxy },
+		readSection: () => ({ ok: true, value: {} }),
+		hostVersion: () => "", pluginVersion: () => "", now: () => "x",
+	});
+	assert.equal(body.complete, false);
+	assert.equal(body.reason, "settings-describe-shape-invalid");
+});
+
+test("回归：巨长稀疏 rows 尽早限长失败，不逐个空洞循环", () => {
+	const sparse = [];
+	sparse.length = 1_000_000; // 全部为空洞
+	const started = Date.now();
+	const body = buildHostSettingsView({
+		settings: { describe: () => sparse },
+		readSection: () => ({ ok: true, value: {} }),
+		hostVersion: () => "", pluginVersion: () => "", now: () => "x",
+	});
+	assert.equal(body.complete, false);
+	assert.equal(body.reason, "settings-describe-shape-invalid");
+	assert.ok(Date.now() - started < 2000, "限长应立即生效，不遍历百万空洞");
+});
+
 test("同一行 secrets 内重复 sidecar 路径冲突：整域拒绝，不静默择一", () => {
 	const r = row({
 		ns: "web-search-deepseek",
