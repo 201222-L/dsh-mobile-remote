@@ -170,7 +170,7 @@ test("GET /api/skills: a missing skills service degrades to 200 + unavailable", 
 		assert.equal(status, 200, "a missing catalog must not be a 5xx");
 		assert.deepEqual(body.skills, []);
 		assert.equal(body.unavailable, true);
-		assert.equal(body.reason, "skills-service-unavailable");
+		assert.deepEqual(Object.keys(body).sort(), ["ok", "skills", "unavailable"], "fork response shape has no diagnostic reason");
 	} finally {
 		harness.clean();
 	}
@@ -186,10 +186,10 @@ test("GET /api/skills: a throwing service degrades and logs, without leaking the
 		assert.equal(status, 200);
 		assert.deepEqual(body.skills, []);
 		assert.equal(body.unavailable, true);
-		assert.equal(body.reason, "list-failed");
+		assert.deepEqual(Object.keys(body).sort(), ["ok", "skills", "unavailable"], "fork response shape has no diagnostic reason");
 		assert.equal(JSON.stringify(body).includes("/private/path"), false, "error text must not reach the client");
 		const logged = harness.logger.warnings.join("\n");
-		assert.ok(logged.includes("skills list unavailable"), "the failure must be observable in logs");
+		assert.ok(logged.includes("skills list unavailable"), "the failure must remain observable in logs");
 		assert.equal(logged.includes("/private/path"), false, "the log line must not carry the raw error text either");
 	} finally {
 		harness.clean();
@@ -243,28 +243,27 @@ test("GET /api/skills: an unknown session is 404, consistent with /commands", as
 
 // ── dynamic cwd ────────────────────────────────────────────────────────────
 
-test("GET /api/skills: the catalog follows the session's current cwd on every call", async () => {
+test("GET /api/skills: the immutable session header cwd is reused on every call", async () => {
   const seen = [];
-  let cwd = "/workspace/before";
+  const headers = [{ cwd: "/workspace/original" }, { cwd: "/workspace/original" }];
   const harness = createHarness({
-    agents: { get: () => ({ session: { header: { get cwd() { return cwd; } } } }) },
+    agents: {
+      get: (id) => ({ session: { header: headers[id === "session-2" ? 1 : 0] }, sessionId: id }),
+    },
     skills: { async list(options) { seen.push(options.cwd); return []; } },
   });
   try {
     await callSkills(harness.route);
-    cwd = "/workspace/after";
-    await callSkills(harness.route);
-    assert.deepEqual(seen, ["/workspace/before", "/workspace/after"], "the cwd must be re-read, never cached at startup");
+    await callSkills(harness.route, { sessionId: "session-2" });
+    assert.deepEqual(seen, ["/workspace/original", "/workspace/original"], "the original header cwd must not be swapped for a mutable projection");
   } finally {
     harness.clean();
   }
 });
 
-test("GET /api/skills: an unresolvable session cwd degrades instead of falling back to a wrong directory", async () => {
+test("GET /api/skills: a live session with no recorded cwd keeps the fork process.cwd fallback", async () => {
   const seen = [];
   const harness = createHarness({
-    // A live agent with no header.cwd and no sessions fallback: the endpoint must
-    // not substitute process.cwd() or the first workspace root.
     agents: { get: () => ({ session: { header: {} } }) },
     skills: { async list(options) { seen.push(options.cwd); return []; } },
   });
@@ -272,9 +271,7 @@ test("GET /api/skills: an unresolvable session cwd degrades instead of falling b
     const { status, body } = await callSkills(harness.route);
     assert.equal(status, 200);
     assert.deepEqual(body.skills, []);
-    assert.equal(body.unavailable, true);
-    assert.equal(body.reason, "session-cwd-missing");
-    assert.deepEqual(seen, [], "no directory must be listed at all");
+    assert.deepEqual(seen, [process.cwd()], "documented compatibility fallback, not a proof of the session project");
   } finally {
     harness.clean();
   }
@@ -295,23 +292,57 @@ test("GET /api/skills: session cwd comes from the sessions snapshot when the age
   }
 });
 
-// ── scoped registry failures must not silently fall back ───────────────────
+// ── scope routing / fallback ───────────────────────────────────────────────
 
-test("GET /api/skills: a throwing agent-preset scope fails closed, it does not fall back to the global catalog", async () => {
-  let globalListed = false;
+test("GET /api/skills: a scoped registry receives the exact target agent with no self-comparison", async () => {
+  const seen = [];
+  const scopeCalls = [];
+  const agentA = { id: "session-a", session: { header: { cwd: "/workspace/A" } }, sessionId: "session-a" };
+  const agentB = { id: "session-b", session: { header: { cwd: "/workspace/B" } }, sessionId: "session-b" };
+  const harness = createHarness({
+    agents: { get: (id) => (id === "session-a" ? agentA : id === "session-b" ? agentB : undefined) },
+    agentPresets: {
+      serviceFor(agent, key) {
+        scopeCalls.push([agent, key]);
+        return { id: `registry-${agent.id}`, async list(options) { seen.push({ agent, options }); return []; } };
+      },
+    },
+    skills: { async list() { throw new Error("global must not be used"); } },
+  });
+  try {
+    await callSkills(harness.route, { sessionId: "session-a" });
+    await callSkills(harness.route, { sessionId: "session-b" });
+    assert.deepEqual(scopeCalls.map(([agent, key]) => [agent.id, key]), [
+      ["session-a", "skills"],
+      ["session-b", "skills"],
+    ], "scope resolution must bind the requested agent and the skills service");
+    assert.deepEqual(seen.map(({ agent, options }) => [agent.id, options.cwd]), [
+      ["session-a", "/workspace/A"],
+      ["session-b", "/workspace/B"],
+    ]);
+    assert.equal(seen[0].agent, agentA);
+    assert.equal(seen[1].agent, agentB);
+    assert.notEqual(seen[0].agent, seen[1].agent, "two sessions must not share a scope object");
+    assert.equal(seen[0].options.scope, agentA);
+    assert.equal(seen[1].options.scope, agentB);
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: a throwing scope resolver keeps the fork global fallback without leaking text", async () => {
   const harness = createHarness({
     agents: { get: () => agentFor() },
     agentPresets: { serviceFor() { throw new Error("scope exploded /private/path"); } },
-    skills: { async list() { globalListed = true; return [{ name: "global", description: "", invocation: { userInvocable: true } }]; } },
+    skills: { async list() { return [{ name: "global", description: "", invocation: { userInvocable: true } }]; } },
   });
   try {
     const { status, body } = await callSkills(harness.route);
     assert.equal(status, 200);
-    assert.deepEqual(body.skills, [], "listing the global catalog here would show the wrong skill set");
-    assert.equal(body.unavailable, true);
-    assert.equal(body.reason, "scoped-registry-failed");
-    assert.equal(globalListed, false, "the global service must not be consulted after a scope failure");
+    assert.deepEqual(body.skills.map((skill) => skill.name), ["global"], "documented fork compatibility fallback");
+    assert.equal(body.unavailable, undefined);
     assert.equal(JSON.stringify(body).includes("/private/path"), false, "the scope error text must not leak");
+    assert.equal(harness.logger.warnings.join("\n").includes("/private/path"), false, "logs must stay redacted");
   } finally {
     harness.clean();
   }
@@ -335,9 +366,8 @@ test("GET /api/skills: the full response carries only the four allowed skill fie
   });
   try {
     const { body } = await callSkills(harness.route);
-    // Top level is exactly ok + cwdSource + skills: cwdSource tells the App whether
-    // the directory is live truth or an old host's header snapshot.
-    assert.deepEqual(Object.keys(body).sort(), ["cwdSource", "ok", "skills"]);
+    // Top level is exactly the accepted fork's ok + skills: no new diagnostic fields.
+    assert.deepEqual(Object.keys(body).sort(), ["ok", "skills"]);
     assert.deepEqual(Object.keys(body.skills[0]).sort(), ["description", "modelInvocable", "name", "whenToUse"]);
     const raw = JSON.stringify(body);
     for (const forbidden of ["/abs/skill/path", "secret body", "/abs/res", "someone"]) {
@@ -403,74 +433,31 @@ test("GET /api/skills: a live agent resolved through no dormant path is read dir
   }
 });
 
-// ── live cwd truth vs the immutable session header ────────────────────────
+// ── immutable header A / effective B / old-host compatibility ─────────────
 //
-// session.header.cwd is the session's ORIGINAL project and never changes; the
-// effective directory lives in the workingDirectory service (projection fed by
-// working-directory/change). These cases pin that the endpoint prefers the live
-// value and never quietly reports the stale header one.
+// Product decision: keep the accepted fork behaviour and use the *original*
+// same-session header cwd. A workingDirectory projection may report a different
+// effective directory after `cd`; the catalog deliberately stays on A. This is
+// a compatibility choice, not a claim that A is the safest directory.
 
-test("GET /api/skills: the live working directory wins over a stale session header", async () => {
+test("GET /api/skills: an effective working directory B never replaces immutable header A", async () => {
   const seen = [];
   const harness = createHarness({
-    // The header still says /workspace/original, but the user changed directory.
-    agents: { get: () => ({ session: { header: { cwd: "/workspace/original" } } }) },
-    workingDirectory: { async ensure() { return "/workspace/moved-to"; } },
+    agents: { get: () => ({ session: { header: { cwd: "/workspace/A" } } }) },
+    workingDirectory: { async ensure() { return "/workspace/B"; } },
     skills: { async list(options) { seen.push(options.cwd); return []; } },
   });
   try {
     const { status, body } = await callSkills(harness.route);
     assert.equal(status, 200);
-    assert.deepEqual(seen, ["/workspace/moved-to"], "the catalog must be listed against the effective directory, not the header");
-    assert.equal(body.cwdSource, "working-directory");
+    assert.deepEqual(seen, ["/workspace/A"], "the catalog must keep the original header semantics");
+    assert.equal(body.cwdSource, undefined, "no new diagnostic field may be added to the response");
   } finally {
     harness.clean();
   }
 });
 
-test("GET /api/skills: an unavailable working directory fails closed instead of using the stale header", async () => {
-  let listed = false;
-  const harness = createHarness({
-    agents: { get: () => ({ session: { header: { cwd: "/workspace/original" } } }) },
-    workingDirectory: {
-      async ensure() {
-        throw Object.assign(new Error("neither current nor original exists"), { code: "WORKING_DIRECTORY_UNAVAILABLE" });
-      },
-    },
-    skills: { async list() { listed = true; return []; } },
-  });
-  try {
-    const { status, body } = await callSkills(harness.route);
-    assert.equal(status, 200);
-    assert.deepEqual(body.skills, []);
-    assert.equal(body.unavailable, true);
-    assert.equal(body.reason, "working-directory-unavailable");
-    assert.equal(listed, false, "falling back to the header here would list the wrong project's skills");
-    assert.equal(JSON.stringify(body).includes("/workspace/original"), false, "the stale directory must not leak");
-  } finally {
-    harness.clean();
-  }
-});
-
-test("GET /api/skills: the live directory is re-resolved on every request", async () => {
-  const seen = [];
-  let current = "/workspace/one";
-  const harness = createHarness({
-    agents: { get: () => ({ session: { header: { cwd: "/workspace/original" } } }) },
-    workingDirectory: { async ensure() { return current; } },
-    skills: { async list(options) { seen.push(options.cwd); return []; } },
-  });
-  try {
-    await callSkills(harness.route);
-    current = "/workspace/two";
-    await callSkills(harness.route);
-    assert.deepEqual(seen, ["/workspace/one", "/workspace/two"], "each request must consult the live service again");
-  } finally {
-    harness.clean();
-  }
-});
-
-test("GET /api/skills: an old host without workingDirectory still serves, labelled session-header", async () => {
+test("GET /api/skills: an old host without workingDirectory still serves from the header", async () => {
   const seen = [];
   const harness = createHarness({
     agents: { get: () => ({ session: { header: { cwd: "/workspace/legacy" } } }) },
@@ -481,8 +468,8 @@ test("GET /api/skills: an old host without workingDirectory still serves, labell
     const { status, body } = await callSkills(harness.route);
     assert.equal(status, 200, "a host without the service must not break the menu");
     assert.deepEqual(seen, ["/workspace/legacy"]);
-    assert.equal(body.cwdSource, "session-header");
     assert.deepEqual(body.skills.map((skill) => skill.name), ["s"]);
+    assert.deepEqual(Object.keys(body).sort(), ["ok", "skills"]);
   } finally {
     harness.clean();
   }
@@ -498,7 +485,33 @@ test("GET /api/skills: a workingDirectory lacking ensure() is treated as an old 
   try {
     const { body } = await callSkills(harness.route);
     assert.deepEqual(seen, ["/workspace/partial"]);
-    assert.equal(body.cwdSource, "session-header", "a service without ensure() cannot supply live truth");
+    assert.deepEqual(Object.keys(body).sort(), ["ok", "skills"]);
+  } finally {
+    harness.clean();
+  }
+});
+
+test("GET /api/skills: a dormant session resumes and keeps its restored header cwd", async () => {
+  const seen = [];
+  const resumeCalls = [];
+  const harness = createHarness({
+    agents: {
+      get: () => undefined,
+      resume: async (options) => {
+        resumeCalls.push(options);
+        return { agent: { id: "dormant-1", session: { header: { cwd: "/workspace/dormant" } }, sessionId: "dormant-1" } };
+      },
+    },
+    skills: { async list(options) { seen.push(options); return [{ name: "dormant-skill", description: "", invocation: { userInvocable: true } }]; } },
+  });
+  try {
+    const { status, body } = await callSkills(harness.route, { sessionId: "dormant-1" });
+    assert.equal(status, 200);
+    assert.equal(resumeCalls.length, 1, "the accepted fork wakes dormant sessions for the skills menu");
+    assert.equal(resumeCalls[0].resumeSessionId, "dormant-1");
+    assert.equal(seen[0].cwd, "/workspace/dormant");
+    assert.equal(seen[0].scope.id, "dormant-1");
+    assert.deepEqual(body.skills.map((skill) => skill.name), ["dormant-skill"]);
   } finally {
     harness.clean();
   }

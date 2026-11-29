@@ -5,10 +5,12 @@
 // in argv shape or rev-list handling surfaces here.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { apply } from "../lib/index.js";
 import { createBundledGitReadProvider } from "../lib/git-read-bundled-provider.js";
 import { createGitReadService } from "../lib/git-read-service.js";
 
@@ -361,6 +363,181 @@ test("branches(): octopus upstream follows the FIRST merge entry only", async ()
 });
 
 // ── #159: tag listing ──────────────────────────────────────────────────────
+
+// HTTP-level regression for the endpoint that exposes the real provider above.
+// Requests are dispatched through the production route handler (not a network
+// listener), so body bytes below are FakeResponse bytes, not wire-transport
+// evidence. Auth/405/binding checks are real handler paths.
+class RouteResponse extends EventEmitter {
+  constructor() {
+    super();
+    this.chunks = [];
+    this.headersSent = false;
+  }
+  writeHead(statusCode, headers) {
+    this.statusCode = statusCode;
+    this.headers = headers;
+    this.headersSent = true;
+  }
+  write(chunk) {
+    this.chunks.push(String(chunk));
+    return true;
+  }
+  end(chunk = "") {
+    if (chunk !== "") this.chunks.push(String(chunk));
+    this.emit("finish");
+  }
+  destroy() {
+    this.destroyed = true;
+    this.emit("close");
+  }
+}
+
+class RouteRequest extends EventEmitter {
+  constructor(url, method = "GET", { token = true } = {}) {
+    super();
+    this.url = url;
+    this.method = method;
+    this.headers = {
+      host: "127.0.0.1",
+      ...(token ? { "x-mobile-token": "1234567890123456" } : {}),
+    };
+    this.socket = { remoteAddress: "127.0.0.1" };
+  }
+  pause() {}
+}
+
+function tagRouteHarness(root, subprocessAdapter) {
+  const routes = [];
+  const config = {
+    path: "/m", authToken: "1234567890123456", cookieName: "dsh_mobile_token",
+    trustedHosts: [], sessionTtlMs: 60_000, rechargeUrl: "https://example.test/top-up",
+    maxConnections: 4, pushUrls: [], pushCooldownMs: 1, doneGraceMs: 1,
+    pushContent: "minimal", rateLimit: {}, lanBridge: { enabled: false, port: 3080, host: "127.0.0.1" },
+    approvalMode: "mobile",
+  };
+  const sessions = {
+    A: { id: "A", header: { cwd: root } },
+    B: { id: "B", header: { cwd: root } },
+  };
+  const provided = new Map([
+    ["sessions", { get: (id) => sessions[id] }],
+    ["workspaceRegistry", { list: () => [{ path: root }] }],
+    ["sessionQuery", { readSession: async () => ({ events: [] }) }],
+  ]);
+  if (subprocessAdapter) provided.set("subprocess", subprocessAdapter);
+  const ctx = {
+    webServer: { host: "127.0.0.1", port: 43121, register(spec) { routes.push(spec); return () => {}; } },
+    logger: { warnings: [], warn(message) { this.warnings.push(String(message)); }, info() {} },
+    get(name) { return provided.get(name); },
+    provide(name, value) { provided.set(name, value); },
+    on() { return () => {}; },
+    effect(callback) { return callback?.() ?? (() => {}); },
+    inject() {},
+  };
+  const dispose = apply(ctx, config);
+  const route = routes.find((spec) => spec.path === "/m/api")?.handler;
+  assert.equal(typeof route, "function");
+  async function call(url, method = "GET", options = {}) {
+    const req = new RouteRequest(url, method, options);
+    const res = new RouteResponse();
+    const finished = new Promise((resolve) => res.once("finish", resolve));
+    route(req, res);
+    await finished;
+    const raw = res.chunks.join("");
+    let body;
+    try { body = JSON.parse(raw); } catch { body = raw; }
+    return { status: res.statusCode, body, raw, byteLength: Buffer.byteLength(raw) };
+  }
+  return { call, clean() { dispose?.(); } };
+}
+
+test("GET /api/git/tags: auth, method, required parameters and session/repository binding", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-tags-route-"));
+  try {
+    fixture(root);
+    git(root, "tag", "sample");
+    const harness = tagRouteHarness(root, subprocess());
+    try {
+      const repository = await harness.call("/m/api/git/repository?sessionId=A");
+      assert.equal(repository.status, 200, JSON.stringify(repository.body));
+      const repositoryId = repository.body.repositoryId;
+      assert.ok(repositoryId, "a real repository id must be issued");
+      const tagPath = `/m/api/git/tags?sessionId=A&repositoryId=${encodeURIComponent(repositoryId)}`;
+
+      const noToken = await harness.call(tagPath, "GET", { token: false });
+      assert.equal(noToken.status, 401);
+      const wrongMethod = await harness.call(tagPath, "POST");
+      assert.equal(wrongMethod.status, 405);
+      const missingSession = await harness.call("/m/api/git/tags");
+      assert.equal(missingSession.status, 400);
+      const missingRepository = await harness.call("/m/api/git/tags?sessionId=A");
+      assert.equal(missingRepository.status, 400);
+      const wrongSession = await harness.call(`/m/api/git/tags?sessionId=B&repositoryId=${encodeURIComponent(repositoryId)}`);
+      assert.equal(wrongSession.status, 403);
+      const wrongRepository = await harness.call("/m/api/git/tags?sessionId=A&repositoryId=repo_invalid");
+      assert.equal(wrongRepository.status, 403);
+
+      const valid = await harness.call(tagPath);
+      assert.equal(valid.status, 200);
+      assert.ok(valid.body.tags.some((tag) => tag.shortName === "sample"));
+      const head = await harness.call(tagPath, "HEAD");
+      assert.equal(head.status, 200);
+      assert.ok(head.byteLength > 0, "FakeResponse records a body; this is not a wire-level HEAD assertion");
+    } finally {
+      harness.clean();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): local and custom-refspec tracking use real Git counts; corrupt upstream fails closed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "git-branches-real-"));
+  try {
+    fixture(root);
+    const head = git(root, "rev-parse", "HEAD");
+    git(root, "branch", "local-up");
+    git(root, "config", "branch.local-up.remote", ".");
+    git(root, "config", "branch.local-up.merge", "refs/heads/main");
+    git(root, "remote", "add", "mirror", "https://example.invalid/repo.git");
+    git(root, "config", "--replace-all", "remote.mirror.fetch", "+refs/heads/*:refs/mirror/*");
+    git(root, "update-ref", "refs/mirror/main", head);
+    git(root, "branch", "custom-up");
+    git(root, "config", "branch.custom-up.remote", "mirror");
+    git(root, "config", "branch.custom-up.merge", "refs/heads/main");
+    git(root, "checkout", "-q", "local-up");
+    writeFileSync(join(root, "ahead.txt"), "ahead\n");
+    git(root, "add", "ahead.txt");
+    git(root, "commit", "-qm", "ahead");
+    git(root, "update-ref", "refs/heads/custom-up", "HEAD");
+
+    const provider = providerFor(root);
+    const rows = await provider.branches(root);
+    for (const [name, tracking] of [["local-up", "refs/heads/main"], ["custom-up", "refs/mirror/main"]]) {
+      const row = rows.find((candidate) => candidate.name === `refs/heads/${name}`);
+      assert.ok(row, `${name} must be listed`);
+      assert.equal(row.tracking, tracking, "use the full ref Git resolved, not a rebuilt short name");
+      assert.equal(row.ahead, 1);
+      assert.equal(row.behind, 0);
+    }
+
+    // Corrupt ONLY the upstream target object: the local branch and its object stay intact.
+    const missing = "1".repeat(40);
+    writeFileSync(join(root, ".git", "refs", "mirror", "main"), `${missing}\n`);
+    const check = spawnSync("git", ["-C", root, "show-ref", "--verify", "--quiet", "refs/mirror/main"], { encoding: "utf8" });
+    assert.notEqual(check.status, 1, "a missing object must not look like an ordinary deleted ref");
+    await assert.rejects(
+      () => providerFor(root).branches(root),
+      (error) => error?.code === "git-command-failed",
+      "a corrupt upstream target fails closed instead of fabricating 0/0",
+    );
+    assert.equal(git(root, "rev-parse", "HEAD").length, 40, "the local branch survived the upstream-only corruption");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 
 test("tags(): lightweight and annotated tags are listed with their commit targets", async () => {
   const root = mkdtempSync(join(tmpdir(), "git-tags-"));
