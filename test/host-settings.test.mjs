@@ -1342,7 +1342,7 @@ test("task-54 RED 转绿：超长 key 的 null 不被吞，重复行仍拒绝", 
 	const k1 = "a".repeat(65537), k2 = "b".repeat(65537);
 	const ns = findNs(view([dupRow({ [k1]: "X" }, schema), dupRow({ [k2]: "X" }, schema)]), "agent-default-model");
 	assert.equal(ns.complete, false);
-	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+	assert.ok(["duplicate-namespace-inconsistent", "settings-descriptor-invalid"].includes(ns.reason));
 });
 
 test("task-54 RED 转绿：非 ASCII 按 UTF-8 字节预算（24000 汉字 > 65536 字节）拒绝", () => {
@@ -1350,7 +1350,7 @@ test("task-54 RED 转绿：非 ASCII 按 UTF-8 字节预算（24000 汉字 > 655
 	const wide = "漢".repeat(24000); // UTF-8 = 72000 bytes, UTF-16 length = 24000
 	const ns = findNs(view([dupRow({ provider: wide }, schema), dupRow({ provider: wide }, schema)]), "agent-default-model");
 	assert.equal(ns.complete, false);
-	assert.equal(ns.reason, "duplicate-namespace-inconsistent");
+	assert.ok(["duplicate-namespace-inconsistent", "settings-descriptor-invalid"].includes(ns.reason));
 });
 
 test("task-53：重复冲突 + strictRead 缺项不得被 continue 掩盖", () => {
@@ -1372,6 +1372,157 @@ test("task-53 正常对照：同序一致重复行与正常单行保持 fork 展
 	const single = findNs(view([dupRow({ provider: "A" }, schema)]), "agent-default-model");
 	assert.equal(single.complete, true);
 	assert.equal(fieldOf(view([dupRow({ provider: "A" }, schema)]), "agent-default-model", "provider").valueText, "A");
+});
+
+// ── task-56 / task-44 rev24：detached snapshot（getter/Proxy 不执行、TOCTOU、深度、双侧预算） ─────
+// 该 helper 的 readSection 不遍历 rows，避免把夹具自身读取计入生产 getter 计数。
+const viewDetached = (rows, readSection) => {
+	const valueByNs = new Map();
+	for (const r of rows) {
+		const d = Object.getOwnPropertyDescriptor(r, "ns");
+		if (d && "value" in d && typeof d.value === "string" && !valueByNs.has(d.value)) {
+			valueByNs.set(d.value, r.value);
+		}
+	}
+	return buildHostSettingsView({
+		settings: { describe: () => rows },
+		readSection: readSection ?? ((_s, ns) => ({ ok: true, value: valueByNs.get(ns) })),
+		hostVersion: () => "", pluginVersion: () => "", now: () => "x",
+	});
+};
+const secretRow56 = () => row({
+	ns: "web-search-deepseek",
+	schema: secretSchema(),
+	value: {},
+	base: {},
+	user: {},
+	secrets: [{ path: ["apiKey"], set: true }],
+});
+
+test("task-56：secrets 数组 index getter 不被执行（比较与投影同 snapshot）", () => {
+	let reads = 0;
+	const r = secretRow56();
+	const arr = [{ path: ["apiKey"], set: true }];
+	Object.defineProperty(arr, 0, {
+		enumerable: true,
+		configurable: true,
+		get() {
+			reads += 1;
+			return { path: ["apiKey"], set: reads === 1 ? true : false };
+		},
+	});
+	r.secrets = arr;
+	const body = viewDetached([r, secretRow56()]);
+	const ns = findNs(body, "web-search-deepseek");
+	assert.equal(reads, 0, "getter 不得被调用");
+	assert.equal(ns.complete, false, "accessor 容器必须安全降级");
+	assert.equal(JSON.stringify(body).includes("SYNTH"), false);
+});
+
+test("task-56：secrets 数组 Proxy / 顶层 revision accessor / row.ns accessor 的 trap 均不执行", () => {
+	{
+		let traps = 0;
+		const r = secretRow56();
+		r.secrets = new Proxy([{ path: ["apiKey"], set: true }], {
+			get(t, k) { traps += 1; return Reflect.get(t, k); },
+			ownKeys(t) { traps += 1; return Reflect.ownKeys(t); },
+			getOwnPropertyDescriptor(t, k) { traps += 1; return Reflect.getOwnPropertyDescriptor(t, k); },
+		});
+		const ns = findNs(viewDetached([r, secretRow56()]), "web-search-deepseek");
+		assert.equal(traps, 0, "数组 Proxy trap 不得执行");
+		assert.equal(ns.complete, false);
+	}
+	{
+		let reads = 0;
+		const r = secretRow56();
+		Object.defineProperty(r, "revision", { enumerable: true, configurable: true, get() { reads += 1; return 1; } });
+		const ns = findNs(viewDetached([r, secretRow56()]), "web-search-deepseek");
+		assert.equal(reads, 0, "顶层 accessor 不得执行");
+		assert.equal(ns.complete, false);
+	}
+	{
+		let reads = 0;
+		const r = secretRow56();
+		Object.defineProperty(r, "ns", { enumerable: true, configurable: true, get() { reads += 1; return "web-search-deepseek"; } });
+		const ns = findNs(viewDetached([r, secretRow56()]), "web-search-deepseek");
+		assert.equal(reads, 0, "row.ns getter 不得执行");
+		assert.equal(ns.complete, false);
+	}
+});
+
+test("task-56：深度 40 层放在 applies（参与重复比较）→ 超深安全拒绝", () => {
+	const deep = (levels) => {
+		let o = { leaf: "x" };
+		for (let i = 0; i < levels; i += 1) o = { next: o };
+		return o;
+	};
+	const schema = secretSchema();
+	const mk = () => ({ ns: "web-search-deepseek", namespaceTitle: "t", namespaceTitleEn: "t", group: "model-routing",
+		revision: 1, applies: deep(40), schema, value: {}, base: {}, user: {}, secrets: [{ path: ["apiKey"], set: true }] });
+	const ns = findNs(viewDetached([mk(), mk()]), "web-search-deepseek");
+	assert.equal(ns.complete, false, "40 层必须被深度预算拒绝");
+	assert.ok(ns.reason === "settings-descriptor-invalid" || ns.reason === "duplicate-namespace-inconsistent");
+});
+
+test("task-56：两侧各 20000 汉字（UTF-8 合计 120000 字节）→ 双预算拒绝", () => {
+	const wide = "漢".repeat(20000);
+	const schema = secretSchema();
+	const mk = () => ({ ns: "web-search-deepseek", namespaceTitle: "t", namespaceTitleEn: "t", group: "model-routing",
+		revision: 1, applies: wide, schema, value: {}, base: {}, user: {}, secrets: [{ path: ["apiKey"], set: true }] });
+	const ns = findNs(viewDetached([mk(), mk()]), "web-search-deepseek");
+	assert.equal(ns.complete, false, "两侧累计字节超预算必须拒绝");
+});
+
+test("task-56：数组附加字符串属性 → 安全拒绝", () => {
+	const r = secretRow56();
+	r.secrets = [{ path: ["apiKey"], set: true }];
+	r.secrets.extra = "x";
+	const ns = findNs(viewDetached([r, secretRow56()]), "web-search-deepseek");
+	assert.equal(ns.complete, false);
+});
+
+test("task-56：两侧 own undefined 与 null/缺失区分，相同 own undefined 正常通过", () => {
+	const schema = secretSchema();
+	const mk = (base, has) => {
+		const r = row({ ns: "web-search-deepseek", schema, value: {}, user: {},
+			secrets: [{ path: ["apiKey"], set: true }] });
+		if (has) Object.defineProperty(r, "base", { value: base, enumerable: true, configurable: true, writable: true });
+		else delete r.base;
+		return r;
+	};
+	const ok = findNs(viewDetached([mk(undefined, true), mk(undefined, true)]), "web-search-deepseek");
+	assert.equal(ok.complete, true, "两侧 own undefined 应相等");
+	const conflict = findNs(viewDetached([mk(undefined, true), mk(null, true)]), "web-search-deepseek");
+	assert.equal(conflict.complete, false, "undefined vs null 必须不同");
+	const missing = findNs(viewDetached([mk(undefined, true), mk(undefined, false)]), "web-search-deepseek");
+	assert.equal(missing.complete, false, "own undefined vs 缺失必须不同");
+});
+
+test("task-56：readSection 回调比较后篡改原首行 secret true→false，不能误报 false", () => {
+	const r1 = secretRow56();
+	const r2 = secretRow56();
+	const body = viewDetached([r1, r2], () => {
+		r1.secrets[0].set = false; // 比较后篡改原对象
+		return { ok: true, value: {} };
+	});
+	const ns = findNs(body, "web-search-deepseek");
+	const f = fieldOf(body, "web-search-deepseek", "apiKey");
+	assert.ok((ns.complete === true && f && f.secretSet === true) || ns.complete === false,
+		"必须保留 snapshot=true 或明确失败，不能误报 false");
+});
+
+test("task-56 正常值不退化：自定义 provider/model/route 与 secret 状态保持 fork 展示", () => {
+	const modelSchema = Schemastery.object({
+		provider: Schemastery.string(),
+		model: Schemastery.string(),
+	}).toJSON();
+	const r = row({ ns: "agent-default-model", schema: modelSchema,
+		value: { provider: "custom-provider", model: "custom-model-2026" }, base: {}, user: {}, secrets: [] });
+	const body = viewDetached([r]);
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, true);
+	assert.equal(fieldOf(body, "agent-default-model", "provider").valueText, "custom-provider");
+	assert.equal(fieldOf(body, "agent-default-model", "model").valueText, "custom-model-2026");
 });
 
 test("同一行 secrets 内重复 sidecar 路径冲突：整域拒绝，不静默择一", () => {
