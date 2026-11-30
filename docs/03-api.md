@@ -2040,7 +2040,7 @@ retry-after: 5
 
 - 走内核 `ctx.agentTeams.setEnabled(agent, enabled)`（与 PC 端 `remote.agentTeams.setEnabled` 同一方法），**不**直接追加 `team/mode` 事件；
 - 内核要求**活着的根 Agent**：休眠会话先走与 `/send`、`/commands` 同一条 `agents.resume` 路径（带折叠出的模型，避免恢复时静默降级），再切换；恢复不出来 → `409 session-not-live`；
-- 子代理会话由内核判定并拒绝（`TEAM_NOT_ROOT` 等错误码原样透传），App 侧也对 `parentSession` 非空的会话隐藏开关；
+- 子代理会话不拥有选择（内核 `TEAM_NOT_ROOT` 等错误码原样透传）：插件对 `header.origin === "subagent"` 的活会话直接不返回 `teamMode`，App 再按会话 `origin` 二次校验（休眠会话走这里），因此开关不会出现在子代理会话里；**fork 出来的独立会话只带 `parentSession`、没有 `origin`，它是新的根，照常可切换**；
 - 响应体与 GET 同形（`{ ok, sessionId, config }`），切换后即可看到新的 `config.teamMode`。
 
 **错误码**

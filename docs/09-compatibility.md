@@ -49,7 +49,7 @@
 | `agents` | 会话创建、状态 | 硬依赖（内核核心） | 同上 |
 | `workspaceRegistry` | 工作区列表、会话归档（与 PC 端同一份状态） | 软依赖 | 归档/工作区筛选不可用；App 回退为 cwd 前缀分组（旧版兼容路径） |
 | `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断 |
-| `agentTeams` + `agentTeam` 投影（0.2.1-rc.2+） | 智能体团队模式读写（PC 端模型菜单同款开关，v3.4） | 可选 | **服务或投影缺一即视为不支持**：`capabilities.teamMode.supported=false`、`config.teamMode=null`，App 隐藏开关；其余功能不受影响。子代理会话没有自己的投影 → 自然隐藏 |
+| `agentTeams` + `agentTeam` 投影（0.2.1-rc.2+） | 智能体团队模式读写（PC 端模型菜单同款开关，v3.4） | 可选 | **服务或投影缺一即视为不支持**：`capabilities.teamMode.supported=false`、`config.teamMode=null`，App 隐藏开关；其余功能不受影响。子代理会话（`header.origin === "subagent"`）不下发，App 按 `origin` 二次校验；fork 是新的根，照常可切换 |
 | `messageFeedback` | 消息 👍/👎（与 PC 端同一份） | 软依赖 | 反馈菜单隐藏/报错 |
 | `approval` | 权限策略读取（`setPolicy` 仅当存在时调用） | 可选 | 跳过策略写入 |
 | `credentials` | DeepSeek 余额查询 | 可选 | 回退环境变量 `DEEPSEEK_API_KEY`；都没有则余额不可用 |

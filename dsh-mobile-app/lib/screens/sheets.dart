@@ -341,8 +341,11 @@ void showModelSheet(
           }
         }
 
-        // v3.4：智能体团队（Team）——当前会话即时生效；新建草稿不提供（内核在创建时定默认）。
-        final team = draft == null ? store.sessionConfig.teamMode : null;
+        // v3.4：智能体团队（Team）——当前会话即时生效；新建草稿不提供（内核在创建时定默认），
+        // 子代理会话不拥有选择（只认 origin：fork 出来的独立会话仍是新的根）。
+        final team = draft == null && !store.currentSessionIsSubagent
+            ? store.sessionConfig.teamMode
+            : null;
 
         Future<void> pickEffort(String? effort) async {
           if (saving || selected == null) return;

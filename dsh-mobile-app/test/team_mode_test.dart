@@ -101,6 +101,50 @@ void main() {
     expect(find.byType(Switch), findsNothing);
   });
 
+  test('currentSessionIsSubagent 只认 origin：fork（仅 parentSession）仍是新的根', () {
+    final store = AppStore()
+      ..sessionId = 'sub'
+      ..sessions = [
+        Session(id: 'sub', createdAt: 0, origin: 'subagent', parentSession: 'root'),
+        Session(id: 'fork', createdAt: 0, parentSession: 'root'),
+        Session(id: 'root', createdAt: 0),
+      ];
+    expect(store.currentSessionIsSubagent, isTrue);
+    store.sessionId = 'fork';
+    expect(store.currentSessionIsSubagent, isFalse);
+    store.sessionId = 'missing';
+    expect(store.currentSessionIsSubagent, isFalse);
+    store.sessionId = null;
+    expect(store.currentSessionIsSubagent, isFalse);
+  });
+
+  testWidgets('子代理会话不显示团队开关（即使宿主下发了 teamMode）', (tester) async {
+    final store = AppStore()
+      ..catalog = catalog
+      ..sessionId = 'sub'
+      ..sessions = [Session(id: 'sub', createdAt: 0, origin: 'subagent')]
+      ..sessionConfig = SessionConfig(
+        provider: 'a',
+        model: 'alpha',
+        teamMode: const SessionTeamMode(enabled: true),
+      );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showModelSheet(context, store),
+              child: const Text('Open picker'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open picker'));
+    await tester.pumpAndSettle();
+    expect(find.text('启用智能体团队协作'), findsNothing);
+  });
+
   testWidgets('新建会话草稿不显示团队开关', (tester) async {
     final store = AppStore()
       ..catalog = catalog

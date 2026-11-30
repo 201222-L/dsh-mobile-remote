@@ -43,7 +43,7 @@
 - `npm test`：470 用例 / 0 失败 / 19 跳过（新增 `test/team-mode.test.mjs` 11 项）；
 - `npm run check`：179 + 15 + 19 全过（契约门禁含新端点文档）；
 - `flutter analyze`：0 issue；
-- `flutter test`：1422 全过（新增 `team_mode_test.dart` 6 项、`issue96_completion_notification_test.dart` 14 项）。
+- `flutter test`：1424 全过（新增 `team_mode_test.dart` 8 项、`issue96_completion_notification_test.dart` 14 项）。
 
 ## 3.3.0（2026-11-27，build 36）— 上游化整合（PR #98）+ 会话/SSE 稳定化
 
