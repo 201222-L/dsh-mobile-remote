@@ -728,19 +728,26 @@ test("describe 抛错 / 返回非数组 / 严格读取器抛错 → 各自稳定
 	assert.equal(notArray.reason, "settings-describe-shape-invalid");
 });
 
-test("严格读取器判为读不到 → 该命名空间 fail-closed，其它命名空间不受连坐", () => {
+test("目标域快照不可证明 → 该命名空间 fail-closed，其它命名空间不受连坐", () => {
+	// 新契约：不再二次调用 readSection；fail-closed 由首次 redacted describe 的
+	// detached 快照决定。reader 抛错/失败不应再被触发（真实链路避免 getter/二次 describe）。
+	let readerCalls = 0;
 	const body = view([
 		row({
 			ns: "web-search-deepseek",
 			schema: envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict: { model: 1 } } }, 2),
 			value: { model: "deepseek-v4-flash" },
 		}),
-	], { readSection: (settings, ns) => (ns === "web-search-deepseek" ? { ok: false, reason: "settings-describe-threw" } : readSectionOk(settings, ns)) });
-	const broken = findNs(body, "web-search-deepseek");
-	assert.equal(broken.complete, false);
-	assert.equal(broken.reason, "settings-describe-threw");
-	assert.deepEqual(broken.fields, []);
-	assert.equal(body.complete, false, "任一命名空间失败则 complete:false");
+		row({
+			ns: "agent-default-model",
+			schema: envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict: { provider: 1 } } }, 2),
+			value: { provider: "ok-provider" },
+		}),
+	], { readSection: (settings, ns) => { readerCalls += 1; return readSectionOk(settings, ns); } });
+	assert.equal(readerCalls, 0, "不得二次调用 readSection（可能触发未脱敏 describe/getter）");
+	const good = findNs(body, "agent-default-model");
+	assert.equal(good.complete, true, "无关目标域不受连坐");
+	assert.equal(fieldOf(body, "agent-default-model", "provider").valueText, "ok-provider");
 });
 
 test("命名空间在本宿主不存在 → 整段省略（不是错误，也不是「关闭」）", () => {
@@ -1390,13 +1397,16 @@ const viewDetached = (rows, readSection) => {
 		hostVersion: () => "", pluginVersion: () => "", now: () => "x",
 	});
 };
-const secretRow56 = () => row({
+// 固定同一个真实 toJSON schema：避免每次 fresh schema 的 UID 差异导致比较阶段假绿。
+const SECRET_SCHEMA_56 = secretSchema();
+const secretRow56 = (extra = {}) => row({
 	ns: "web-search-deepseek",
-	schema: secretSchema(),
+	schema: SECRET_SCHEMA_56,
 	value: {},
 	base: {},
 	user: {},
 	secrets: [{ path: ["apiKey"], set: true }],
+	...extra,
 });
 
 test("task-56：secrets 数组 index getter 不被执行（比较与投影同 snapshot）", () => {
@@ -1498,17 +1508,35 @@ test("task-56：两侧 own undefined 与 null/缺失区分，相同 own undefine
 	assert.equal(missing.complete, false, "own undefined vs 缺失必须不同");
 });
 
-test("task-56：readSection 回调比较后篡改原首行 secret true→false，不能误报 false", () => {
+test("task-56：共享 schema 双行 getter 多次读误报被消除，受保护二次 redacted 不触发 accessor（强断言）", () => {
+	// 两行共享同一真实 schema，先断言除目标外完全一致（排除 schema UID 假绿）。
 	const r1 = secretRow56();
 	const r2 = secretRow56();
-	const body = viewDetached([r1, r2], () => {
-		r1.secrets[0].set = false; // 比较后篡改原对象
-		return { ok: true, value: {} };
+	assert.equal(r1.schema, r2.schema, "两行必须共享同一 schema 对象");
+	assert.deepEqual(Object.keys(r1).sort(), Object.keys(r2).sort(), "除目标外结构一致");
+	// secrets[0].set 用 data descriptor 的 getter 模拟“比较读一次 true、后续读 false”。
+	// detached snapshot 只读一次 → true；若去掉 snapshot 在投影时再读 → false（变异红对照）。
+	let reads = 0;
+	const arr = [{ path: ["apiKey"], set: true }];
+	Object.defineProperty(arr, 0, {
+		enumerable: true,
+		configurable: true,
+		get() {
+			reads += 1;
+			return { path: ["apiKey"], set: reads === 1 ? true : false };
+		},
 	});
+	r1.secrets = arr;
+	let rawDescribeCalls = 0;
+	const body = buildHostSettingsView({
+		settings: { describe(opts) { if (opts?.redactSecrets !== true) rawDescribeCalls += 1; return [r1, r2]; } },
+		readSection: () => { throw new Error("readSection must not be called"); },
+		hostVersion: () => "", pluginVersion: () => "", now: () => "",
+	});
+	assert.equal(rawDescribeCalls, 0, "不得发起无参/未脱敏 describe；受保护复核只用 redacted");
 	const ns = findNs(body, "web-search-deepseek");
-	const f = fieldOf(body, "web-search-deepseek", "apiKey");
-	assert.ok((ns.complete === true && f && f.secretSet === true) || ns.complete === false,
-		"必须保留 snapshot=true 或明确失败，不能误报 false");
+	assert.equal(ns.complete, false, "accessor 容器不可证明 → 安全拒绝，不能展示误报状态");
+	assert.equal(ns.fields.length, 0, "不得输出任何密钥状态");
 });
 
 test("task-56 正常值不退化：自定义 provider/model/route 与 secret 状态保持 fork 展示", () => {
@@ -1606,6 +1634,85 @@ test("回归：巨长稀疏 rows 尽早限长失败，不逐个空洞循环", ()
 	assert.equal(body.complete, false);
 	assert.equal(body.reason, "settings-describe-shape-invalid");
 	assert.ok(Date.now() - started < 2000, "限长应立即生效，不遍历百万空洞");
+});
+
+// ── task-44 rev58：已声明 sKey 槽的引用必须可解析（正式仓库回归） ──────────────
+// 这些用例直接调用生产 buildHostSettingsView，首次/二次 describe 返回不同 UID 分配，
+// 确保命中 compareSchemaSemantic 的 sKey 引用槽分支（外部脚本红绿不算门禁）。
+const sKeySchema = (rootId, innerId, sKey) => ({
+	uid: rootId,
+	refs: {
+		[innerId]: { type: "string", meta: {} },
+		[rootId]: { type: "dict", meta: {}, inner: innerId, ...(sKey === undefined ? {} : { sKey }) },
+	},
+});
+const sKeyView = (makeSchema, extraRows = []) => {
+	let n = 0;
+	return buildHostSettingsView({
+		settings: {
+			describe(opts) {
+				assert.equal(opts?.redactSecrets, true, "不得发起未脱敏 describe");
+				n += 1;
+				return [row({ ns: "agent-default-model", schema: makeSchema(n), value: { provider: "A" } }), ...extraRows];
+			},
+		},
+		readSection: () => ({ ok: true, value: {} }),
+		hostVersion: () => "", pluginVersion: () => "", now: () => "x",
+	});
+};
+
+test("sKey 已声明但两侧 refs 均缺该 ID → settings-snapshot-changed", () => {
+	const body = sKeyView((n) => sKeySchema(n === 1 ? 2 : 3, n === 1 ? 1 : 4, n === 1 ? 998 : 999));
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "settings-snapshot-changed");
+	assert.equal(ns.fields.length, 0);
+});
+
+test("sKey 两侧声明不同缺 ID 且 inner 不同 → 安全失败", () => {
+	const body = sKeyView((n) => sKeySchema(n === 1 ? 2 : 5, n === 1 ? 1 : 4, n === 1 ? 998 : 997));
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "settings-snapshot-changed");
+});
+
+test("sKey 仅一侧声明且该 ref 缺失 → 安全失败", () => {
+	const body = sKeyView((n) => n === 1
+		? sKeySchema(2, 1, undefined)
+		: sKeySchema(3, 4, 999));
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, false);
+	assert.equal(ns.reason, "settings-snapshot-changed");
+});
+
+test("双方均未声明可选 sKey（不同 UID 分配）→ 正常展示", () => {
+	const body = sKeyView((n) => ({
+		uid: n === 1 ? 2 : 5,
+		refs: {
+			[n === 1 ? 1 : 4]: { type: "string", meta: {} },
+			[n === 1 ? 2 : 5]: { type: "object", meta: {}, dict: { provider: n === 1 ? 1 : 4 } },
+		},
+	}));
+	const ns = findNs(body, "agent-default-model");
+	assert.equal(ns.complete, true);
+	assert.equal(fieldOf(body, "agent-default-model", "provider").valueText, "A");
+});
+
+test("sKey 冲突只影响目标域，无关 namespace 仍展示", () => {
+	const other = row({
+		ns: "web-search-deepseek",
+		schema: secretSchema(),
+		value: {},
+		base: {},
+		user: {},
+		secrets: [{ path: ["apiKey"], set: true }],
+	});
+	const body = sKeyView((n) => sKeySchema(n === 1 ? 2 : 3, n === 1 ? 1 : 4, n === 1 ? 998 : 999), [other]);
+	const target = findNs(body, "agent-default-model");
+	const unrelated = findNs(body, "web-search-deepseek");
+	assert.equal(target.complete, false, "目标域 sKey 冲突必须失败");
+	assert.equal(unrelated.complete, true, "无关域不得连坐");
+	assert.ok(fieldOf(body, "web-search-deepseek", "apiKey"));
 });
 
 test("同一行 secrets 内重复 sidecar 路径冲突：整域拒绝，不静默择一", () => {
