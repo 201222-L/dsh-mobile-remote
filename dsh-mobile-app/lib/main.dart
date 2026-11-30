@@ -207,6 +207,13 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
         _bannerSessionTitle = null;
       });
       AppLog.instance.log('通知：进入会话 $sessionId → 收起横幅');
+      // v3.4：进入会话即收掉该会话的完成/失败通知——终态结果没有 resolved 帧，
+      // 不由用户进会话触发就永远不会消失（issue #96 第 3 条）。
+      _queueAttention(() async {
+        for (final id in _ledger.resolveTerminalForSession(sessionId)) {
+          await LocalNotifier.instance.cancel(id);
+        }
+      });
     };
     // 悬浮球迷你面板动作（原生 → Flutter）：打开会话 / 去充值
     const MethodChannel('dsh/floating').setMethodCallHandler((call) async {
@@ -444,7 +451,10 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
       sessionId: event.sessionId,
       toolName: event.toolName,
       reason: event.kind == AttentionKind.approval ? event.summary : null,
-      prompt: event.kind == AttentionKind.question ? event.summary : null,
+      // 问询与任务结果共用 summary 作为正文；审批用 reason。
+      prompt: event.kind == AttentionKind.question || event.kind.isTerminal
+          ? event.summary
+          : null,
       sessionTitle: title,
     );
     final status = switch (result) {
@@ -465,6 +475,9 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
     if (latest?.sessionId == LocalNotifier.instance.visibleSession) return;
     // Attention cards use the structured event path, which also checks channel state.
     if (latest?.kind == 'needs-answer') return;
+    // v3.4：完成/失败也走结构化判据（_handleAttention），不从这里再弹一道横幅；
+    // 没通知权限时判据自己会回退到横幅（issue #96 第 1 条的同类形态）。
+    if (latest?.kind == 'completed' || latest?.kind == 'failed') return;
     final now = DateTime.now();
     if (!force && now.difference(_lastBannerAt).inSeconds < 10) {
       AppLog.instance.log(

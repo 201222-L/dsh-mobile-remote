@@ -341,6 +341,12 @@ void showModelSheet(
           }
         }
 
+        // v3.4：智能体团队（Team）——当前会话即时生效；新建草稿不提供（内核在创建时定默认），
+        // 子代理会话不拥有选择（只认 origin：fork 出来的独立会话仍是新的根）。
+        final team = draft == null && !store.currentSessionIsSubagent
+            ? store.sessionConfig.teamMode
+            : null;
+
         Future<void> pickEffort(String? effort) async {
           if (saving || selected == null) return;
           if (draft != null) {
@@ -361,6 +367,23 @@ void showModelSheet(
             if (e is ApiException && (e.code == 'session/model-unavailable' || e.code == 'model-select-failed')) {
               await store.refreshCatalog(force: true);
             }
+            if (sheetCtx.mounted) {
+              showToast(sheetCtx, '${L10n.t('切换失败：', 'Switch failed: ')}$e');
+            }
+          } finally {
+            if (sheetCtx.mounted) setSheet(() => saving = false);
+          }
+        }
+
+        // v3.4：团队开关与模型/强度同一条写入路径（`POST /m/api/session-config`），
+        // 值只认插件回传的投影，不做乐观更新——切换失败时开关保持原状并报错。
+        Future<void> pickTeam(bool enabled) async {
+          if (saving) return;
+          setSheet(() => saving = true);
+          try {
+            await store.applySessionConfig({'teamEnabled': enabled});
+            if (sheetCtx.mounted) setSheet(() {});
+          } catch (e) {
             if (sheetCtx.mounted) {
               showToast(sheetCtx, '${L10n.t('切换失败：', 'Switch failed: ')}$e');
             }
@@ -536,6 +559,78 @@ void showModelSheet(
                             ),
                             style: TextStyle(fontSize: 12, color: DshColors.ink3(sheetCtx)),
                           ),
+                        ],
+                        if (team != null) ...[
+                          const SizedBox(height: 14),
+                          Divider(height: 1, color: DshColors.line(sheetCtx)),
+                          const SizedBox(height: 10),
+                          Text(
+                            L10n.t('智能体团队', 'Agent Team'),
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        L10n.t(
+                                          '启用智能体团队协作',
+                                          'Enable agent team collaboration',
+                                        ),
+                                        style: const TextStyle(fontSize: 14),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        team.enabled
+                                            ? (team.tasks > 0
+                                                  ? L10n.t(
+                                                      '共享任务板 · ${team.tasks} 个任务',
+                                                      'Shared task board · ${team.tasks} tasks',
+                                                    )
+                                                  : L10n.t(
+                                                      '共享任务板已开启，子代理共同认领任务',
+                                                      'Shared task board on — teammates claim tasks',
+                                                    ))
+                                            : L10n.t(
+                                                '开启后子代理共用任务板；只影响当前根会话',
+                                                'Teammates share a task board; root session only',
+                                              ),
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: DshColors.ink3(sheetCtx),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch(
+                                  value: team.enabled,
+                                  onChanged: saving
+                                      ? null
+                                      : (v) => pickTeam(v),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (team.failure != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 4),
+                              child: Text(
+                                '${L10n.t('任务板状态异常：', 'Task board error: ')}${team.failure}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: DshColors.danger(sheetCtx),
+                                ),
+                              ),
+                            ),
                         ],
                       ],
                     ),

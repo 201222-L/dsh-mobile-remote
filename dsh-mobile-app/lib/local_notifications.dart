@@ -47,6 +47,19 @@ enum AttentionShowResult { shown, blocked, failed }
         : '等待你授权';
     return (title: '需要授权：$name', body: '$detail\n$who');
   }
+  if (kind == 'completed') {
+    // 正文是插件「真结束」判定给出的 detail（含轮次/耗时）；缺省时给最小可读文案。
+    final text = (prompt != null && prompt.trim().isNotEmpty)
+        ? prompt.trim()
+        : '任务已完成';
+    return (title: '任务完成', body: '$text\n$who');
+  }
+  if (kind == 'failed') {
+    final text = (prompt != null && prompt.trim().isNotEmpty)
+        ? prompt.trim()
+        : '任务未能完成';
+    return (title: '任务失败', body: '$text\n$who');
+  }
   final text = (prompt != null && prompt.trim().isNotEmpty)
       ? prompt.trim()
       : 'agent 在等你回答';
@@ -210,7 +223,7 @@ class LocalNotifier {
         const AndroidNotificationChannel(
           _channelId,
           _channelName,
-          description: '审批与提问提醒（App 在线时）',
+          description: '审批、提问与任务结果提醒（App 在线时）',
           importance: Importance.high,
         ),
       );
@@ -350,7 +363,7 @@ class LocalNotifier {
           android: AndroidNotificationDetails(
             _channelId,
             _channelName,
-            channelDescription: '审批与提问提醒（App 在线时）',
+            channelDescription: '审批、提问与任务结果提醒（App 在线时）',
             importance: Importance.high,
             priority: Priority.high,
             category: AndroidNotificationCategory.message,

@@ -25,6 +25,18 @@ String normalizeAgentStatus(Object? status) =>
 class AppStore extends ChangeNotifier {
   // ── 数据 ──
   String? sessionId; // 当前会话
+  /// 当前会话是否是**子代理**会话（v3.4：团队模式只属于根会话）。
+  ///
+  /// 只认 `origin`，不用 `parentSession`——用户主动 fork 的会话有 parentSession 但它是
+  /// 新的根，可以有自己的团队选择（与 ADR / Session 模型注释一致）。
+  bool get currentSessionIsSubagent {
+    final id = sessionId;
+    if (id == null) return false;
+    for (final s in sessions) {
+      if (s.id == id) return s.origin == 'subagent';
+    }
+    return false;
+  }
   Catalog? catalog;
   SessionConfig sessionConfig = SessionConfig();
   List<Session> sessions = [];
@@ -1718,6 +1730,15 @@ class AppStore extends ChangeNotifier {
         );
       }
       refreshNotifs();
+      // v3.4（issue #96 第 3 条）：完成/失败与审批走同一条判据链路（decideAttention）。
+      // 只认插件「真结束」判定产出的通知，不在这里按 turn/end 自己弹。
+      if (n is Map) {
+        final event = completionAttentionFromNotify(
+          n,
+          source: api.notificationScope,
+        );
+        if (event != null) onAttentionEvent?.call(event);
+      }
       return;
     }
     if (type == 'mobile/frame') {

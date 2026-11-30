@@ -13,14 +13,23 @@
 
 import 'dart:math' as math;
 
-/// 通知种类。完成类（turn/end）**不在**范围内：它每轮都发，含子代理与中止，
-/// 做成通知会退化成上一版的「横幅 37 条」。
+/// 通知种类。
+///
+/// `approval` / `question` 是**待办**：需要用户处理，进入会话或结算帧到达后撤销。
+/// `completed` / `failed` 是**终态结果**（v3.4，issue #96 第 3 条）：只在插件判定
+/// 「真结束」（agent idle + 宽限 + 无 active goal）后由 `mobile/notify` 下发，
+/// App **不**按 `turn/end` 自己弹——多轮长任务会因此退化成刷屏。
 enum AttentionKind {
   approval('approval'),
-  question('question');
+  question('question'),
+  completed('completed'),
+  failed('failed');
 
   const AttentionKind(this.wire);
   final String wire;
+
+  /// 终态结果：不参与待办快照对账，进入会话后一次性撤销。
+  bool get isTerminal => this == completed || this == failed;
 
   static AttentionKind? tryParse(String? v) {
     for (final k in values) {
@@ -29,6 +38,10 @@ enum AttentionKind {
     return null;
   }
 }
+
+/// 终态通知的固定 identity：同一会话同类结果共用一个 key 与通知 id，
+/// 后一次结果原地替换前一条（按会话合并，不在通知栏堆一列）。
+const String terminalAttentionIdentity = '_session';
 
 /// 一条需要用户处理的事件（审批或问询）。
 class AttentionEvent {
@@ -79,6 +92,37 @@ String attentionKey({
   required String identity,
   String source = '',
 }) => '${source.isEmpty ? '' : '$source|'}$kind|$sessionId|$identity';
+
+/// 从 `mobile/notify` 帧里的 notification 构造终态事件（v3.4，issue #96 第 3 条）。
+///
+/// 只接受插件聚合出的 `completed` / `failed`：这正是「真结束」判定的产物
+/// （agent idle + 宽限 + 无 active goal，子代理会话已被插件抑制）。审批/问询
+/// 已由 `mobile/frame` 走各自的链路，这里返回 null 交给它们。
+/// identity 固定为 [terminalAttentionIdentity]：同一会话同类结果合并成一条。
+AttentionEvent? completionAttentionFromNotify(
+  Map<dynamic, dynamic> notification, {
+  required String source,
+  DateTime? now,
+}) {
+  final rawKind = notification['kind'];
+  final kind = AttentionKind.tryParse(rawKind is String ? rawKind : null);
+  if (kind == null || !kind.isTerminal) return null;
+  final sessionId = notification['sessionId'];
+  if (sessionId is! String || sessionId.isEmpty) return null;
+  final time = notification['time'];
+  final detail = notification['detail'];
+  final text = detail is String ? detail.trim() : '';
+  return AttentionEvent(
+    kind: kind,
+    sessionId: sessionId,
+    identity: terminalAttentionIdentity,
+    at: time is int
+        ? DateTime.fromMillisecondsSinceEpoch(time)
+        : (now ?? DateTime.now()),
+    summary: text.isEmpty ? null : text,
+    source: source,
+  );
+}
 
 /// 业务通知 id 的起始号段。
 ///
@@ -379,11 +423,15 @@ class AttentionLedger {
 
   /// A complete snapshot follows pending-frame replay in the same SSE stream.
   /// Reconcile only that host; other hosts and service notification IDs stay intact.
+  ///
+  /// v3.4：`completed` / `failed` 是**终态结果**，从不出现在 pending 快照里——
+  /// 若参与对账，每次重连都会被误判成"已结算"而被撤销（issue #96 第 3 条）。
   List<int> reconcile(String source, Set<String> pendingKeys) {
     final cancel = <int>[];
     for (final entry in _byKey.values) {
       if (entry.source != source ||
           entry.status == AttentionStatus.resolved ||
+          entry.kind.isTerminal ||
           pendingKeys.contains(entry.key)) {
         continue;
       }
@@ -391,6 +439,19 @@ class AttentionLedger {
       cancel.add(entry.id);
     }
     return cancel;
+  }
+
+  /// 撤销某会话全部仍活跃的终态通知（进入会话时调用），返回被撤销的通知 id。
+  List<int> resolveTerminalForSession(String sessionId) {
+    final ids = <int>[];
+    for (final entry in _byKey.values) {
+      if (entry.sessionId != sessionId) continue;
+      if (!entry.kind.isTerminal) continue;
+      if (entry.status == AttentionStatus.resolved) continue;
+      entry.status = AttentionStatus.resolved;
+      ids.add(entry.id);
+    }
+    return ids;
   }
 
   /// 移除记录（对账时用：系统里已经没有这条通知了）。
