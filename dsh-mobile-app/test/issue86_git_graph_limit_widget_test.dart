@@ -375,6 +375,9 @@ void main() {
       240,
       scrollable: find.byType(Scrollable).first,
     );
+    // v3.5：设置页内容变长，scrollUntilVisible 只保证构建；再 ensureVisible 才能命中点击。
+    await tester.ensureVisible(row);
+    await tester.pumpAndSettle();
     // 设置行 trailing 显示当前值（不是只在 sub 里）。
     expect(find.descendant(of: row, matching: find.text('5')), findsOneWidget);
 

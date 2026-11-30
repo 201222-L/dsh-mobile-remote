@@ -47,10 +47,27 @@ String previewEncodingLabel(PreviewEncoding encoding) => switch (encoding) {
   PreviewEncoding.binary => 'BINARY',
 };
 
+/// 不可预览的分类（issue #97）：文件信息页据此给出本地化原因，而不是直接把
+/// 后端的中文 reason 铺到英文界面上。
+enum PreviewUnavailableKind {
+  /// 出现 NUL 字节 / UTF-16 判分失败等：确实是二进制。
+  binary,
+
+  /// GB18030 文本需要平台解码，但平台解码失败。
+  gb18030,
+
+  /// 其它原因（文案由 [PreviewUnavailable.reason] 原样展示）。
+  other,
+}
+
 /// 不可预览，附人类可读原因。
 class PreviewUnavailable extends PreviewVerdict {
-  const PreviewUnavailable(this.reason);
+  const PreviewUnavailable(
+    this.reason, {
+    this.kind = PreviewUnavailableKind.other,
+  });
   final String reason;
+  final PreviewUnavailableKind kind;
 }
 
 /// 文本编码判定结果。
@@ -281,10 +298,16 @@ PreviewVerdict buildPreview(
       : bytes;
   final detected = encoding ?? detectPreviewEncoding(slice);
   if (detected == PreviewEncoding.binary) {
-    return const PreviewUnavailable('二进制文件，无法以文本预览');
+    return const PreviewUnavailable(
+      '二进制文件，无法以文本预览',
+      kind: PreviewUnavailableKind.binary,
+    );
   }
   if (detected == PreviewEncoding.gb18030) {
-    return const PreviewUnavailable('GB18030 文件：需要平台解码');
+    return const PreviewUnavailable(
+      'GB18030 文件：需要平台解码',
+      kind: PreviewUnavailableKind.gb18030,
+    );
   }
   return PreviewText(
     text: decodePreviewText(slice, detected),

@@ -16,6 +16,8 @@ import '../session_files_controller.dart';
 import '../session_files_logic.dart';
 import '../store.dart';
 import '../theme.dart';
+import '../turn_file_actions.dart';
+import '../widgets/file_info_card.dart';
 import '../widgets/git_file_viewer.dart';
 import 'git_browser_sheet.dart';
 
@@ -91,6 +93,14 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   /// 宿主是否支持文件提交历史（capability `fileHistory` 且会话在仓库内）。
   bool _fileHistoryAvailable = false;
 
+  /// issue #97：预览页「下载」进行中（按钮转圈 + 防重复触发）。
+  bool _downloading = false;
+
+  /// 是否处于文件预览上下文中（预览中或预览加载中）。
+  bool get _inPreview =>
+      _c.stage == BrowseStage.preview ||
+      (_c.stage == BrowseStage.loading && _c.previewPath.isNotEmpty);
+
   @override
   void initState() {
     super.initState();
@@ -159,6 +169,43 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     }
   }
 
+  /// issue #97：预览页右上角「下载」——复用「⋮ → 保存到手机」的同一条保存链路
+  /// （流式下载到临时文件 → `dsh/files` `saveFileFromPath`），失败会明确报错。
+  Future<void> _downloadPreview() async {
+    final path = _c.previewPath;
+    if (path.isEmpty || _downloading) return;
+    setState(() => _downloading = true);
+    try {
+      await savePreviewFileToPhone(
+        context,
+        api: _c.apiClient,
+        absolutePath: path,
+        name: _c.previewName,
+      );
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  /// 下载按钮（预览上下文才出现，与「刷新」并列在右上角）。
+  List<Widget> _previewDownloadActions() {
+    if (!_inPreview) return const [];
+    return [
+      IconButton(
+        key: const Key('sf-download'),
+        tooltip: L10n.t('下载', 'Download'),
+        icon: _downloading
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : const Icon(Icons.download_outlined),
+        onPressed: _downloading ? null : _downloadPreview,
+      ),
+    ];
+  }
+
   /// 文件查看器顶部的「提交历史」入口；能力缺失时隐藏。
   List<Widget> _historyActions() {
     if (!_fileHistoryAvailable) return const [];
@@ -220,6 +267,7 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
                 : L10n.t('文件', 'Files'),
           ),
           actions: [
+            ..._previewDownloadActions(),
             IconButton(
               key: const Key('sf-refresh'),
               icon: const Icon(Icons.refresh),
@@ -384,6 +432,21 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   Widget _preview() {
     final v = _c.preview;
     if (v is PreviewUnavailable) {
+      // issue #97：不可预览不再只给一句提示——展示文件信息卡（类型/大小/
+      // 修改时间/前 64 字节 hexdump + 下载），用户能分辨「文件坏了」还是
+      // 「格式不支持预览」。返回与提交历史入口保持不变。
+      final info = _c.previewInfo;
+      if (info != null) {
+        return FileInfoCard(
+          key: const Key('sf-preview'),
+          info: info,
+          onDownload: _downloadPreview,
+          downloading: _downloading,
+          leading: _previewBackButton(),
+          topActions: _historyActions(),
+          keys: const FileInfoKeys(prefix: 'sf-preview'),
+        );
+      }
       return GitFileViewer(
         key: const Key('sf-preview'),
         mode: GitFileViewerMode.content,

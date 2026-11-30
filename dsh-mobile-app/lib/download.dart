@@ -38,12 +38,23 @@ class DownloadCancelled implements Exception {
 
 /// 前缀下载结果：用于预览只取前 N 字节。
 class DownloadPrefix {
-  const DownloadPrefix({required this.bytes, this.total});
+  const DownloadPrefix({
+    required this.bytes,
+    this.total,
+    this.contentType,
+    this.lastModifiedMs,
+  });
 
   final Uint8List bytes;
 
   /// 文件总字节数；旧插件/无 Content-Length/Content-Range 时为 null。
   final int? total;
+
+  /// 响应 `Content-Type`（已去掉 `;charset=` 等参数）；旧插件可能为 null。
+  final String? contentType;
+
+  /// 响应 `Last-Modified` 的毫秒时间戳（文件修改时间）；旧插件/代理可能为 null。
+  final int? lastModifiedMs;
 
   bool get truncated => total != null && total! > bytes.length;
 }

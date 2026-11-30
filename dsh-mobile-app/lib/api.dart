@@ -714,7 +714,26 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
         total = resp.contentLength;
       }
       final bytes = await _readPrefixBytes(resp.stream, maxBytes, idleTimeout);
-      return DownloadPrefix(bytes: bytes, total: total);
+      // issue #97：文件信息页要展示「类型 / 修改时间」；这两个头 `/files` 与
+      // `/turn-file` 的 serveFileBytes 都会返回，旧插件缺失时降级为 null。
+      final contentType = resp.headers['content-type']?.split(';').first.trim();
+      final lastModified = resp.headers['last-modified'];
+      int? lastModifiedMs;
+      if (lastModified != null && lastModified.isNotEmpty) {
+        try {
+          lastModifiedMs = HttpDate.parse(lastModified).millisecondsSinceEpoch;
+        } on FormatException {
+          lastModifiedMs = null;
+        }
+      }
+      return DownloadPrefix(
+        bytes: bytes,
+        total: total,
+        contentType: (contentType == null || contentType.isEmpty)
+            ? null
+            : contentType,
+        lastModifiedMs: lastModifiedMs,
+      );
     } on TimeoutException {
       throw ApiException('预览超时（长时间无数据）');
     } catch (e) {

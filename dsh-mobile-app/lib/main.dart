@@ -410,6 +410,7 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
       permissionGranted: available.permission,
       channelEnabled: available.channel,
       visibleSession: LocalNotifier.instance.visibleSession,
+      inAppAlerts: store.inAppAlerts,
     );
     final entry = _ledger.byKey(event.key);
     if (entry?.status == AttentionStatus.resolved) return;
@@ -471,6 +472,9 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
   /// force=true（悬浮球跳转/回前台）时绕过防抖——"错过的也提醒"。
   void _onNewNotifications(int count, {bool force = false}) {
     if (!_resumed) return;
+    // v3.5（issue #96 第 1 条）：用户选「从不」时不再走这条兜底横幅；
+    // 已知 kind 都已交给结构化判据（见下两行），这里只剩未知类型的旧路径。
+    if (store.inAppAlerts == InAppAlertsMode.off) return;
     final latest = store.latestUnreadNotif;
     if (latest?.sessionId == LocalNotifier.instance.visibleSession) return;
     // Attention cards use the structured event path, which also checks channel state.
