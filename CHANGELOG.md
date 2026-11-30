@@ -1,5 +1,50 @@
 # Changelog
 
+## 3.4.0（2026-11-30，build 37）— 智能体团队开关 + 任务完成系统通知 + 内核映射对齐
+
+> 版本：插件 `3.4.0` / App `3.4.0+37`。本轮对齐 PC 端 DSH `0.2.2-rc.5`（npm `latest`）：
+> 新增与 PC 模型菜单同款的「智能体团队」开关，补上 issue #96 第 3 条（任务完成/失败系统通知），
+> 并把兼容映射里缺的 `0.2.2` 一代写进 docs/09。
+
+### 智能体团队（Team，对齐 PC 端模型菜单）
+
+- App「模型与推理」菜单新增「启用智能体团队协作」开关：与 PC 端同一 `ctx.agentTeams.setEnabled`
+  与同一 `agentTeam` 投影，任一端切换另一端即时可见；
+- `GET /m/api/session-config` 新增可空 `config.teamMode`（`{supported, enabled, tasks, failure?, source}`）；
+  `POST` 接受 `teamEnabled`；`/bootstrap` 与 SSE `hello` 新增 `capabilities.teamMode`；
+- **读写两侧能力探测**：服务或投影缺一即 `supported:false`，App 隐藏开关而不是渲染假开关；
+- 休眠会话切换先走与 `/send`、`/commands` 相同的恢复路径（带折叠模型，避免静默降级），
+  恢复失败 `409 session-not-live`；内核 `TEAM_*` 错误码原样透传（子代理会话由内核拒绝）；
+- 子代理会话没有自身投影 → 自然不显示开关，不做第二套权限判断。
+
+### 通知（issue #96 第 3 条）
+
+- `AttentionKind` 增加 `completed` / `failed`：**只认**插件「真结束」判定（agent idle + 宽限 +
+  无 active goal）产出的 `mobile/notify`，不在 App 侧按 `turn/end` 直接弹；
+- 判据完全复用 `decideAttention`：正看该会话不弹、前台其它页只系统通知、后台只系统通知、
+  无权限回退 App 内横幅；
+- **按会话合并**：固定 identity + 稳定 id，同一会话同类结果后一条原地替换前一条（多轮任务不堆通知栏）；
+- 终态通知不参与 `attention/snapshot` 对账（否则每次重连都会被误撤销），进入会话即撤销；
+- 完成/失败不再走 `onNewNotifications` 的第二条横幅路径——这条重复正是 issue #96 第 1 条的同类形态。
+
+### 内核映射与文档（与 0.2.2-rc.5 对齐）
+
+- `docs/09-compatibility.md`：版本表补 `0.2.2-rc.5` 实测基线（11 项服务在、8 项宿主能力全 `ok`）；
+  新增 **§2.7「0.2.2 移除 `AgentRegistry.roots()`」**（issue #100/#112）与 §2.1 的 `agentTeams` 行；
+  已知问题补第 15/16 条（宿主升级后旧插件模型列表为空、宿主没装 agent-team 时开关隐藏）；
+- `docs/03-api.md`：新增 **§6.29 智能体团队模式契约**（能力位、`config.teamMode`、`teamEnabled`、
+  错误码、与 PC 端刻意不同的 UX），§6.3/§6.4 同步；
+- `docs/02-architecture.md`：时序图与端点表里的 `roots()[0]` / `apiProxy` 改为 `firstAgent` 能力探测
+  与审批/问询瀑布；`docs/03`/`docs/04`/`docs/00` 同步清理 apiProxy 残留描述；
+- `README.md`：兼容性写实测基线 `0.2.2-rc.5`，功能表补团队开关与本地系统通知。
+
+### 验证
+
+- `npm test`：470 用例 / 0 失败 / 19 跳过（新增 `test/team-mode.test.mjs` 11 项）；
+- `npm run check`：179 + 15 + 19 全过（契约门禁含新端点文档）；
+- `flutter analyze`：0 issue；
+- `flutter test`：1422 全过（新增 `team_mode_test.dart` 6 项、`issue96_completion_notification_test.dart` 14 项）。
+
 ## 3.3.0（2026-11-27，build 36）— 上游化整合（PR #98）+ 会话/SSE 稳定化
 
 > 版本：插件 `3.3.0` / App `3.3.0+36`。并入 marktrue-ahu 的整合 PR #98（100 files / +33k，

@@ -93,7 +93,7 @@ sequenceDiagram
     participant E as session/event 事件流
     M->>P: POST /api/send {text}
     P->>P: 认证校验（口令启用时）
-    P->>A: agents.get(sessionId) / roots()[0]
+    P->>A: agents.get(sessionId)（取不到时 firstAgent 能力探测：roots 是函数才调用，否则 list）
     alt 无运行中 agent
         P-->>M: 503 {error:'no-live-agent'}
     else
@@ -188,7 +188,7 @@ graph LR
 | `session-create` | 按 preset 新建会话并覆写配置 | `agents.create`、presets |
 | `notifications` | 事件流聚合（completed/needs-answer/failed） 已读状态（文件持久化 `~/.dsh/mobile-remote/read-notifs.json`） | `ctx.on session/event` |
 | `mobile-actions` | 动作注册表服务 `ctx.mobileActions` + 清单/执行端点 | 注册表（Cordis 语义） |
-| `respond` | 问询/审批应答（v2.3）：经 `apiProxy.respond` 回写，与 PC 端 GUI 同一 pending 通道 | `apiProxy`（`ctx.inject`） |
+| `respond` | 问询/审批应答：走内核 `approval/request`·`user-questions/request` 瀑布（插件注册 answerer），与 PC 端 GUI 同一 pending 通道（`apiProxy` 自 `0.1.2-rc.1` 起已从内核移除） | `approval` / `userQuestions` 服务 + 瀑布 |
 
 ## 12. 关键实现要点
 

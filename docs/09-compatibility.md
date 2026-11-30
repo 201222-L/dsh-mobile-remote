@@ -10,7 +10,7 @@
 
 | 组件 | 要求 |
 |---|---|
-| 桌面端 DSH（Harness） | **v3.1.6 起同时适配两代宿主 API：`0.1.x` 与 `0.2.x`**（见 §2.5）；**`0.2.1` 起进程内网关调用强制 Peer，由 §2.6 适配（issue #34）**。机制基线：`0.1.2-rc.1` 服务包 = DSH Desktop v2.0.5（approval/request 瀑布 answerer + `$events` 远程事件双端审批 + RPC 网关，见 §2）；更早的 `0.1.1-rc.2` 基线 = v2.0.2 起适配。**不按宿主版本号硬拦截**，按能力探测适配（ADR 0017） |
+| 桌面端 DSH（Harness） | **v3.1.6 起同时适配两代宿主 API：`0.1.x` 与 `0.2.x`**（见 §2.5）；**`0.2.1` 起进程内网关调用强制 Peer，由 §2.6 适配（issue #34）**；**`0.2.2-rc.2` 起 `AgentRegistry` 移除 `roots()`，由 §2.7 适配（issue #100/#112）**。当前实测基线：**`0.2.2-rc.5`**（= npm `latest`，2026-11-30 复核：`services` 11/11 在、`hostCapabilities` 8/8 `ok`、`/catalog` 200）；机制基线：`0.1.2-rc.1` 服务包 = DSH Desktop v2.0.5（approval/request 瀑布 answerer + `$events` 远程事件双端审批 + RPC 网关，见 §2）；更早的 `0.1.1-rc.2` 基线 = v2.0.2 起适配。**不按宿主版本号硬拦截**，按能力探测适配（ADR 0017） |
 | dsh-mobile-remote 插件 | **v3.0.0 基线；v3.2.0+ 才提供用量与额度**；`/m/api/diagnostics` 可自检 |
 | 手机 App（Android） | v3.0.0 基线（用量与额度需 v3.2.0+；与插件同版本 = 完美配对）；不同版本可用但"谁旧谁吃亏"，详见 README「版本与兼容」；Android 7.0+、64 位机型 |
 | 字段级兼容（v3.1.0 候选） | `reasoning`/`title` 为纯增量字段：新插件+旧 App 无影响（忽略新字段）；新 App+旧插件自动回退（不渲染折叠块 / 桌面宠物标题兜底短码）——任意组合均可使用 |
@@ -49,6 +49,7 @@
 | `agents` | 会话创建、状态 | 硬依赖（内核核心） | 同上 |
 | `workspaceRegistry` | 工作区列表、会话归档（与 PC 端同一份状态） | 软依赖 | 归档/工作区筛选不可用；App 回退为 cwd 前缀分组（旧版兼容路径） |
 | `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断 |
+| `agentTeams` + `agentTeam` 投影（0.2.1-rc.2+） | 智能体团队模式读写（PC 端模型菜单同款开关，v3.4） | 可选 | **服务或投影缺一即视为不支持**：`capabilities.teamMode.supported=false`、`config.teamMode=null`，App 隐藏开关；其余功能不受影响。子代理会话没有自己的投影 → 自然隐藏 |
 | `messageFeedback` | 消息 👍/👎（与 PC 端同一份） | 软依赖 | 反馈菜单隐藏/报错 |
 | `approval` | 权限策略读取（`setPolicy` 仅当存在时调用） | 可选 | 跳过策略写入 |
 | `credentials` | DeepSeek 余额查询 | 可选 | 回退环境变量 `DEEPSEEK_API_KEY`；都没有则余额不可用 |
@@ -133,6 +134,22 @@
 
 ---
 
+### 2.7 `0.2.2`：`AgentRegistry` 移除 `roots()`（issue #100 / #112）
+
+宿主 `0.2.2-rc.2` 起 agent 注册表不再提供 `roots()`，只剩 `list()`。这是**第三类漂移**：不是签名变化，而是成员**直接消失**——旧代码 `agents.roots()[0]` 抛 `TypeError`，被上层 `try/catch` 吞成「目录为空」，于是 `/catalog` 500、诊断 `checks.modelsRpc=false`、手机端模型选择器空白。
+
+| 差异 | `0.1.x` / `0.2.0` / `0.2.1` | `0.2.2-rc.2`+ | 插件如何判别 | 传错的后果 |
+|---|---|---|---|---|
+| 取首个 root agent | `agents.roots()[0]` | 无 `roots`，退回 `agents.list()` | 先 `typeof agents.roots === "function"` 才调用；属性读取（getter 抛错）、返回空数组、调用抛错都退回 `list()`；两者都不可用返回 `undefined` | `/catalog`、`/send-receipt` 等 500；模型选择器空；诊断 `modelsRpc=false` |
+
+**插件做法（v3.3.0，`firstAgent`）**：能力探测，不查版本号；任何异常都不上抛，最坏是「没有 root agent」而不是 500。
+
+**验证范围（如实标注）**：本机宿主 `0.2.2-rc.5` 端到端验证——`/m/api/diagnostics` 的 `checks.hostCapabilities` 8/8 `ok`（含 `jobs.callerShape` / `settings.read` / `gateway.wireStream` / `gateway.eventsPeer`），`checks.hostGeneration` = `sessionId` / `describe` / `controlArg` / `createPeer`，`/m/api/catalog` 返回 200；夹具 `test/host-compat-022-rc2-agent-roots.test.mjs` 钉住带/不带 `roots` 两代形状。
+
+> ⚠ **升级宿主后「模型列表空了」的常见原因**：宿主升到 `0.2.2` 而插件仍 ≤`3.2.2`。这不是宿主坏了，升级插件（≥3.3.0）即恢复；诊断页 `modelsRpc` 可直接归因。
+
+---
+
 ## 3. Android 多品牌适配
 
 App 为 Flutter 原生 APK（`com.dsh.remote`），渲染后端为 **Impeller（Vulkan，自动回退 OpenGLES）**。
@@ -177,6 +194,8 @@ App 为 Flutter 原生 APK（`com.dsh.remote`），渲染后端为 **Impeller（
 | 12 | 手机在线时桌面端不弹审批/问询框（v3.1.2，issue #9） | 桌面用户无法在 PC 审批/应答（只能手机答或 120s fail-close） | **v3.1.3 修复**：默认 `approvalMode: both` 双端同卡、先答生效（0.1.2-rc.1+）；旧宿主/历史版本可用 `approvalMode: mobile \| desktop` 明确策略 |
 | 13 | `approvalMode: both` 依赖内核 `$events` 通道 | 旧宿主（0.1.1-rc.2 及更早）无法双端同卡 | 自动降级 mobile 并写日志；诊断 `notes` 可查 |
 | 14 | `0.2.1-rc.2` 起进程内网关调用强制显式 Peer（§2.6） | 未适配的插件版本上：RPC 功能报 `gateway/internal`，`$events` 双端审批静默降级 | 已按能力探测适配（`connection.createPeer`）；诊断 `gateway.eventsPeer` 可归因；旧代行为不变 |
+| 15 | `0.2.2-rc.2` 起 `AgentRegistry` 移除 `roots()`（§2.7） | 宿主升级后仍用 ≤3.2.2 插件：`/catalog` 500、模型选择器空白、诊断 `modelsRpc=false`（**静默**，不崩） | 升级插件 ≥3.3.0 即恢复；`firstAgent` 能力探测；诊断 `modelsRpc` 归因 |
+| 16 | 智能体团队开关依赖宿主 `agent-team` 插件（§2.1） | 宿主未装/未启用：App 模型菜单**不显示**团队开关 | 设计如此（不渲染假开关）；`capabilities.teamMode.supported` 可判定 |
 
 ## 6. 内置常量与"写死"数据速查
 
