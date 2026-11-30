@@ -11,9 +11,10 @@
 // 边界：只读；路径夹在会话工作目录内；不做写操作。
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 
 import 'api.dart';
+import 'file_info.dart';
+import 'file_preview.dart';
 import 'models.dart';
 import 'session_files_logic.dart';
 import 'store.dart';
@@ -61,6 +62,11 @@ class SessionFilesController extends ChangeNotifier {
 
   final Api _api;
 
+  /// 本页实际使用的 Api 实例（生产是全局 [api]；测试可注入假服务端）。
+  ///
+  /// issue #97：预览页「下载」复用同一实例，测试注入的 MockClient 才能覆盖保存链路。
+  Api get apiClient => _api;
+
   BrowseStage stage = BrowseStage.loading;
 
   /// 浏览根（会话工作目录），确定后不再变化。
@@ -85,6 +91,13 @@ class SessionFilesController extends ChangeNotifier {
   /// 预览中的文件。
   String previewPath = '';
   PreviewVerdict? preview;
+
+  /// issue #97：不可预览时的文件信息（类型/大小/mtime/前 64 字节），供文件信息卡
+  /// 展示；可预览（文本）时为 null。
+  FileInfoData? previewInfo;
+
+  /// 预览文件名（下载保存用）。
+  String get previewName => _basename(previewPath);
 
   /// 错误原因；`stage == BrowseStage.error` 时有效。
   String errorReason = '';
@@ -243,6 +256,7 @@ class SessionFilesController extends ChangeNotifier {
       currentPath = path;
       preview = null;
       previewPath = '';
+      previewInfo = null;
       lastLoadedAt = DateTime.now();
       stage = BrowseStage.listing;
     } catch (e) {
@@ -268,39 +282,31 @@ class SessionFilesController extends ChangeNotifier {
   Future<void> jumpTo(String path) => loadDir(path);
 
   /// 打开文件预览。
+  ///
+  /// issue #97：预览判定统一走 [resolvePreviewVerdict]（与轮末文件预览页同一入口）；
+  /// 不可预览时用同一份前缀响应构造 [previewInfo]，页面渲染文件信息卡。
   Future<void> openFile(String name) async {
     final path = joinBrowsePath(currentPath, name, sep);
     stage = BrowseStage.loading;
     // 先发布 previewPath：加载态也要能显示 in-content 返回按钮与历史入口。
     previewPath = path;
+    previewInfo = null;
     notifyListeners();
     try {
       final prefix = await _api.downloadFilePrefix(path, kPreviewByteLimit);
-      final bytes = prefix.bytes;
-      final encoding = detectPreviewEncoding(bytes);
-      if (encoding == PreviewEncoding.gb18030) {
-        try {
-          final text = await _filesChannel.invokeMethod<String>('decodeText', {
-            'bytes': bytes,
-            'charset': 'GB18030',
-          });
-          if (text == null) throw StateError('empty decode result');
-          preview = PreviewText(
-            text: text,
-            truncated: prefix.truncated,
-            bytesShown: bytes.length,
-            encodingLabel: previewEncodingLabel(PreviewEncoding.gb18030),
-          );
-        } catch (_) {
-          preview = const PreviewUnavailable('GB18030 文件：系统解码失败');
-        }
-      } else {
-        preview = buildPreview(
-          bytes,
-          encoding: encoding,
-          truncated: prefix.truncated,
-        );
-      }
+      final verdict = await resolvePreviewVerdict(
+        prefix.bytes,
+        truncated: prefix.truncated,
+      );
+      preview = verdict;
+      previewInfo = verdict is PreviewUnavailable
+          ? FileInfoData.fromPrefix(
+              name: _basename(path),
+              displayPath: path,
+              prefix: prefix,
+              notice: previewUnavailableReason(verdict),
+            )
+          : null;
       previewPath = path;
       lastLoadedAt = DateTime.now();
       stage = BrowseStage.preview;
@@ -311,12 +317,11 @@ class SessionFilesController extends ChangeNotifier {
     notifyListeners();
   }
 
-  static const MethodChannel _filesChannel = MethodChannel('dsh/files');
-
   /// 从预览返回所在目录。
   Future<void> closePreview() async {
     preview = null;
     previewPath = '';
+    previewInfo = null;
     await loadDir(currentPath);
   }
 

@@ -23,6 +23,12 @@ void main() {
     ));
     await tester.pump(const Duration(milliseconds: 300));
     expect(tester.takeException(), isNull);
+    // v3.5：设置页新增「App 内提醒」行，外观卡片下移——先滚到可见再断言。
+    await tester.scrollUntilVisible(
+      find.text('主题皮肤'),
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
     expect(find.text('主题皮肤'), findsOneWidget);
     expect(find.text('App 图标'), findsOneWidget);
     expect(find.text('海盐汽水'), findsWidgets);
@@ -46,6 +52,11 @@ void main() {
       ),
     ));
     await tester.pump(const Duration(milliseconds: 300));
+    await tester.scrollUntilVisible(
+      find.text('鲸落星海'),
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
     await tester.ensureVisible(find.text('鲸落星海'));
     await tester.pump();
     await tester.tap(find.text('鲸落星海'));

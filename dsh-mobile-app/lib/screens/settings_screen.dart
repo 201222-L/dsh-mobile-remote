@@ -12,6 +12,7 @@ import '../app_icon.dart';
 import '../app_icon_switcher.dart';
 import '../floating.dart';
 import '../git_models.dart';
+import '../attention.dart';
 import '../keep_alive.dart';
 import '../l10n.dart';
 import '../local_notifications.dart';
@@ -1609,6 +1610,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             onTap: _sendTestPush,
           ),
+          _row(
+            leading: const Icon(Icons.ads_click_outlined),
+            title: L10n.t('App 内提醒', 'In-app alerts'),
+            sub: L10n.t(
+              '默认跟随系统通知：系统通知能到就不再弹横幅，避免同一件事提醒两遍',
+              'Follows system notifications: no duplicate banner when the system one arrives',
+            ),
+            trailing: Text(
+              _inAppAlertsLabel(),
+              style: TextStyle(fontSize: 12, color: brand),
+            ),
+            onTap: _pickInAppAlerts,
+          ),
         ]),
         _card(L10n.t('默认配置', 'Defaults'), [
           _row(
@@ -2034,6 +2048,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// 修改默认权限预设（作用于之后新建的会话）
+  /// v3.5（issue #96 第 1 条）：App 内横幅策略的当前值。
+  String _inAppAlertsLabel() {
+    switch (widget.store.inAppAlerts) {
+      case InAppAlertsMode.auto:
+        return L10n.t('跟随系统通知', 'Follow system');
+      case InAppAlertsMode.on:
+        return L10n.t('总是弹出', 'Always');
+      case InAppAlertsMode.off:
+        return L10n.t('从不', 'Never');
+    }
+  }
+
+  void _pickInAppAlerts() {
+    showChoiceSheet(
+      context,
+      title: L10n.t('App 内提醒', 'In-app alerts'),
+      items: [
+        (
+          id: 'auto',
+          name: L10n.t('跟随系统通知（默认）', 'Follow system notifications (default)'),
+          sub: L10n.t(
+            '系统通知可用时不弹横幅；不可用时用横幅兜底',
+            'Banner only when system notifications are unavailable',
+          ),
+        ),
+        (
+          id: 'on',
+          name: L10n.t('总是弹出', 'Always'),
+          sub: L10n.t(
+            '即使系统通知可用也弹横幅——会同时收到两种提醒',
+            'Also show the banner when system notifications work',
+          ),
+        ),
+        (
+          id: 'off',
+          name: L10n.t('从不', 'Never'),
+          sub: L10n.t(
+            '不弹横幅；系统通知不可用时也没有兜底',
+            'No banner, even without system notifications',
+          ),
+        ),
+      ],
+      selectedId: widget.store.inAppAlerts.wire,
+      onPick: (id) async {
+        await widget.store.setInAppAlerts(InAppAlertsMode.fromWire(id));
+      },
+    );
+  }
+
   void _pickDefaultPerm(AppStore store) {
     final cat = store.catalog;
     if (cat == null) return;

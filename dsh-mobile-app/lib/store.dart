@@ -84,6 +84,8 @@ class AppStore extends ChangeNotifier {
   bool showHiddenFiles = true;
   bool reasoningDefaultExpanded = false; // 思维链默认展开还是折叠（默认折叠：防英文思考刷屏；单条消息仍可点按切换）
   bool timelineDebug = false; // 普通/调试模式：默认普通，调试显示原始事件详情
+  /// v3.5（issue #96 第 1 条）：App 内横幅策略，默认跟随系统通知（不叠第二道提醒）。
+  InAppAlertsMode inAppAlerts = InAppAlertsMode.auto;
   /// issue #52（ADR 0027 §2）：工作步骤展示模式（四档）与收起时机（两档）。
   /// 偏好只存手机本地（不新增宿主设置端点）；默认「标准」+「回答结束后」。
   WorkStepDisplayMode stepDisplayMode = WorkStepDisplayMode.standard;
@@ -334,6 +336,7 @@ class AppStore extends ChangeNotifier {
   static const _kShowHiddenFiles = 'dsh_mr_show_hidden_files';
   static const _kReasoningDefaultExpanded = 'dsh_mr_reasoning_default_expanded';
   static const _kTimelineDebug = 'dsh_mr_timeline_debug';
+  static const _kInAppAlerts = 'dsh_mr_in_app_alerts';
   static const _kStepDisplayMode = 'dsh_mr_step_display_mode';
   static const _kGitGraphBranchLimit = 'dsh_mr_git_graph_branch_limit';
   static const _kTurnFoldTiming = 'dsh_mr_turn_fold_timing';
@@ -364,6 +367,7 @@ class AppStore extends ChangeNotifier {
     // 不迁移、不改变行为（字段仅为旧代码兼容保留，默认 false）。
     showHiddenFiles = prefs.getBool(_kShowHiddenFiles) ?? true;
     timelineDebug = prefs.getBool(_kTimelineDebug) ?? false;
+    inAppAlerts = InAppAlertsMode.fromWire(prefs.getString(_kInAppAlerts));
     stepDisplayMode = WorkStepDisplayMode.values.firstWhere(
       (mode) => mode.name == prefs.getString(_kStepDisplayMode),
       orElse: () => WorkStepDisplayMode.standard,
@@ -928,6 +932,14 @@ class AppStore extends ChangeNotifier {
     timelineDebug = v;
     notifyListeners();
     await _persistPrefs(_kTimelineDebug, v);
+  }
+
+  /// v3.5（issue #96 第 1 条）：App 内横幅策略（跟随系统通知 / 总是 / 从不）。
+  Future<void> setInAppAlerts(InAppAlertsMode mode) async {
+    if (inAppAlerts == mode) return;
+    inAppAlerts = mode;
+    notifyListeners();
+    await _persistPrefs(_kInAppAlerts, mode.wire);
   }
 
   /// issue #52：工作步骤展示模式四档（简洁/标准/详细/完全展开）——改动即时重算。

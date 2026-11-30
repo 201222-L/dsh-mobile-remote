@@ -43,6 +43,32 @@ enum AttentionKind {
 /// 后一次结果原地替换前一条（按会话合并，不在通知栏堆一列）。
 const String terminalAttentionIdentity = '_session';
 
+/// App 内提醒（顶部横幅）策略（v3.5，issue #96 第 1 条）。
+///
+/// 提醒分两层：**系统通知**（通知栏）与 **App 内横幅**（前台浮层）。两者都由
+/// [decideAttention] 一条判据决定，不再有第二条触发路径；这个开关只决定「系统通知
+/// 可用时，还要不要再弹一道 App 内横幅」。
+enum InAppAlertsMode {
+  /// 跟随系统通知（默认）：系统通知可用时不弹横幅，不可用时横幅兜底。
+  auto('auto'),
+
+  /// 总是弹 App 内横幅——即使系统通知可用，会同时收到两种提醒（用户显式选择）。
+  on('on'),
+
+  /// 从不弹 App 内横幅；系统通知不可用时也没有兜底（只剩通知中心记录）。
+  off('off');
+
+  const InAppAlertsMode(this.wire);
+  final String wire;
+
+  static InAppAlertsMode fromWire(String? v) {
+    for (final m in values) {
+      if (m.wire == v) return m;
+    }
+    return auto;
+  }
+}
+
 /// 一条需要用户处理的事件（审批或问询）。
 class AttentionEvent {
   const AttentionEvent({
@@ -164,6 +190,7 @@ class AttentionSnapshot {
     required this.channelEnabled,
     this.visibleSession,
     this.quietHours = false,
+    this.inAppAlerts = InAppAlertsMode.auto,
   });
 
   final AppPhase phase;
@@ -179,6 +206,9 @@ class AttentionSnapshot {
 
   /// 安静时段（本轮不做，预留）。
   final bool quietHours;
+
+  /// 用户选择的 App 内提醒策略（v3.5）。
+  final InAppAlertsMode inAppAlerts;
 }
 
 /// 决策结果。`reason` 只用于日志与诊断，不参与业务。
@@ -204,9 +234,10 @@ class ChannelDecision {
 ///
 /// 与通道矩阵一一对应：
 /// - 前台且正看着该会话 → 直接使用会话卡片；
-/// - 前台其它页面 → 系统通知，不重复显示横幅；
+/// - 前台其它页面 → 系统通知；是否再弹 App 内横幅由 [InAppAlertsMode] 决定
+///   （默认 `auto` = 只在系统通知不可用时兜底）；
 /// - 后台 → 只系统通知（横幅看不见）；
-/// - 无权限/渠道被静音 → 仅在前台其它页面用横幅兜底。
+/// - 无权限/渠道被静音 → 横幅兜底（用户选 `off` 时连兜底也不要）。
 ChannelDecision decideAttention(
   AttentionEvent event,
   AttentionSnapshot snapshot, {
@@ -218,6 +249,7 @@ ChannelDecision decideAttention(
       snapshot.visibleSession == event.sessionId;
 
   final permissionOk = snapshot.permissionGranted && snapshot.channelEnabled;
+  final inApp = snapshot.inAppAlerts;
 
   if (seenRecently) {
     // 同一 key 近期已经提醒过：不再发系统通知，横幅也不重复弹。
@@ -237,6 +269,13 @@ ChannelDecision decideAttention(
   }
 
   if (!permissionOk) {
+    if (inApp == InAppAlertsMode.off) {
+      return const ChannelDecision(
+        system: false,
+        banner: false,
+        reason: 'no-permission-banner-off',
+      );
+    }
     return ChannelDecision(
       system: false,
       banner: snapshot.phase == AppPhase.foreground,
@@ -262,7 +301,8 @@ ChannelDecision decideAttention(
 
   return ChannelDecision(
     system: true,
-    banner: false,
+    // v3.5（issue #96 第 1 条）：默认不再叠一道横幅；只有用户显式选 `on` 才两边都弹。
+    banner: inApp == InAppAlertsMode.on,
     reason: snapshot.phase == AppPhase.foreground ? 'foreground' : 'inactive',
   );
 }

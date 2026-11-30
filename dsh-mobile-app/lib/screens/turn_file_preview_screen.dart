@@ -2,19 +2,28 @@
 //
 // 取数只经 `/m/api/turn-file?sessionId&kind&seq&index`——客户端**不提交路径**，
 // 服务端从会话记录解析。文本复用 GitFileViewer（行号/Markdown/复制），图片用
-// Image.memory + 缩放手势；二进制/超大给明确不可预览提示；失败给原因 + 重试。
+// Image.memory + 缩放手势；失败给原因 + 重试。
+//
+// issue #97（Phase 1）：下载动作收进本页——右上角常驻「下载」；不可预览
+// （二进制 / GB18030 解码失败 / 图片解码失败或过大）时展示文件信息卡（类型、
+// 大小、修改时间、前 64 字节 hexdump + 下载），不再只给一句「无法预览」。
 //
 // 返回用普通 pop：本页不持有会话滚动/折叠状态，ChatScreen 在下面保持原状。
 
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
 import '../api.dart';
 import '../download.dart';
+import '../file_info.dart';
+import '../file_preview.dart';
 import '../l10n.dart';
 import '../session_files_logic.dart';
 import '../theme.dart';
+import '../turn_file_actions.dart';
 import '../turn_tail.dart';
+import '../widgets/file_info_card.dart';
 import '../widgets/git_file_viewer.dart';
 
 /// 图片预览上限：图片不能按文本 256 KiB 截断（会解码失败），单独给 8 MiB；
@@ -66,7 +75,15 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
   Uint8List? _imageBytes;
   PreviewVerdict? _preview;
   bool _imageTooLarge = false;
-  int? _imageTotalBytes;
+
+  /// 图片解码失败（errorBuilder 触发）：下一帧切到文件信息卡。
+  bool _imageDecodeFailed = false;
+
+  /// issue #97：不可预览时的文件信息快照（类型/大小/mtime/前 64 字节）。
+  FileInfoData? _info;
+
+  /// issue #97：下载进行中（右上角按钮转圈 + 防重复触发）。
+  bool _downloading = false;
 
   bool get _isImage => isPreviewableImageName(widget.name);
 
@@ -75,18 +92,20 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
     super.initState();
     _load();
   }
+
   Future<DownloadPrefix> _prefix(int maxBytes) {
     final path = widget.absolutePath;
     if (path != null) return widget.api.downloadFilePrefix(path, maxBytes);
     return widget.api.turnFilePrefix(widget.coordinate!, maxBytes);
   }
 
-
   Future<void> _load() async {
     setState(() {
       _loading = true;
       _error = null;
       _imageTooLarge = false;
+      _imageDecodeFailed = false;
+      _info = null;
     });
     try {
       if (_isImage) {
@@ -94,35 +113,37 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
         final total = prefix.total;
         if (total != null && total > prefix.bytes.length) {
           _imageTooLarge = true;
-          _imageTotalBytes = total;
+          _info = FileInfoData.fromPrefix(
+            name: widget.name,
+            displayPath: widget.display,
+            prefix: prefix,
+            notice: L10n.t(
+              '图片过大，无法在手机预览（${_formatBytes(total)}）',
+              'Image too large to preview (${_formatBytes(total)})',
+            ),
+          );
         } else {
           _imageBytes = prefix.bytes;
+          // 图片正常预览时不展示，但解码失败要用同一份元数据转文件信息卡。
+          _info = FileInfoData.fromPrefix(
+            name: widget.name,
+            displayPath: widget.display,
+            prefix: prefix,
+          );
         }
       } else {
         final prefix = await _prefix(kPreviewByteLimit);
-        final bytes = prefix.bytes;
-        final encoding = detectPreviewEncoding(bytes);
-        if (encoding == PreviewEncoding.gb18030) {
-          try {
-            final text = await _filesChannel.invokeMethod<String>(
-              'decodeText',
-              {'bytes': bytes, 'charset': 'GB18030'},
-            );
-            if (text == null) throw StateError('empty decode result');
-            _preview = PreviewText(
-              text: text,
-              truncated: prefix.truncated,
-              bytesShown: bytes.length,
-              encodingLabel: previewEncodingLabel(PreviewEncoding.gb18030),
-            );
-          } catch (_) {
-            _preview = const PreviewUnavailable('GB18030 文件：系统解码失败');
-          }
-        } else {
-          _preview = buildPreview(
-            bytes,
-            encoding: encoding,
-            truncated: prefix.truncated,
+        final verdict = await resolvePreviewVerdict(
+          prefix.bytes,
+          truncated: prefix.truncated,
+        );
+        _preview = verdict;
+        if (verdict is PreviewUnavailable) {
+          _info = FileInfoData.fromPrefix(
+            name: widget.name,
+            displayPath: widget.display,
+            prefix: prefix,
+            notice: previewUnavailableReason(verdict),
           );
         }
       }
@@ -134,7 +155,22 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
     if (mounted) setState(() {});
   }
 
-  static const MethodChannel _filesChannel = MethodChannel('dsh/files');
+  /// issue #97：下载到手机（与「⋮ → 保存到手机」同一链路），失败明确报错。
+  Future<void> _download() async {
+    if (_downloading) return;
+    setState(() => _downloading = true);
+    try {
+      await savePreviewFileToPhone(
+        context,
+        api: widget.api,
+        coordinate: widget.coordinate,
+        absolutePath: widget.absolutePath,
+        name: widget.name,
+      );
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -145,13 +181,31 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
+        actions: [
+          IconButton(
+            key: const Key('turn-file-download'),
+            tooltip: L10n.t('下载', 'Download'),
+            icon: _downloading
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.download_outlined),
+            onPressed: _downloading ? null : _download,
+          ),
+        ],
       ),
       body: SafeArea(child: _body()),
     );
   }
 
   Widget _body() {
-    if (_isImage) return _imageBody();
+    if (_isImage) {
+      // issue #97：解码失败 → 文件信息卡（可区分「图片坏了」和「不支持预览」）。
+      if (_imageDecodeFailed) return _infoBody();
+      return _imageBody();
+    }
     final verdict = _preview;
     if (_loading || verdict == null) {
       return GitFileViewer(
@@ -165,13 +219,7 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
       );
     }
     if (verdict is PreviewUnavailable) {
-      return GitFileViewer(
-        key: const Key('turn-file-preview'),
-        mode: GitFileViewerMode.content,
-        path: widget.display,
-        notice: verdict.reason,
-        keys: const GitFileViewerKeys(prefix: 'turn-file-preview'),
-      );
+      return _infoBody();
     }
     final text = verdict as PreviewText;
     return GitFileViewer(
@@ -189,6 +237,24 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
     );
   }
 
+  /// 不可预览时的文件信息卡（卡片底部同样有下载按钮，复用同一回调）。
+  Widget _infoBody() {
+    final raw = _info;
+    if (raw == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    final info = _imageDecodeFailed
+        ? raw.withNotice(L10n.t('图片解码失败', 'Failed to decode image'))
+        : raw;
+    return FileInfoCard(
+      key: const Key('turn-file-preview'),
+      info: info,
+      onDownload: _download,
+      downloading: _downloading,
+      keys: const FileInfoKeys(prefix: 'turn-file-preview'),
+    );
+  }
+
   Widget _imageBody() {
     if (_loading && _imageBytes == null) {
       return const Center(child: CircularProgressIndicator());
@@ -201,13 +267,7 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
       );
     }
     if (_imageTooLarge) {
-      return _ImageUnavailable(
-        title: widget.display,
-        message: L10n.t(
-          '图片过大，无法在手机预览（${_formatBytes(_imageTotalBytes)}）',
-          'Image too large to preview (${_formatBytes(_imageTotalBytes)})',
-        ),
-      );
+      return _infoBody();
     }
     final bytes = _imageBytes;
     if (bytes == null) {
@@ -224,10 +284,21 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
           key: const Key('turn-file-preview-image'),
           fit: BoxFit.contain,
           gaplessPlayback: true,
-          errorBuilder: (context, error, stack) => _ImageUnavailable(
-            title: widget.display,
-            message: L10n.t('图片解码失败', 'Failed to decode image'),
-          ),
+          errorBuilder: (context, error, stack) {
+            // 解码失败发生在 build 阶段：帧末再切到文件信息卡，避免 build 期 setState。
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && !_imageDecodeFailed) {
+                setState(() => _imageDecodeFailed = true);
+              }
+            });
+            return Center(
+              child: Icon(
+                Icons.broken_image_outlined,
+                size: 40,
+                color: DshColors.ink2(context),
+              ),
+            );
+          },
         ),
       ),
     );
