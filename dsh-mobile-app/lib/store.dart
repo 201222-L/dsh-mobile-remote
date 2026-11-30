@@ -1718,6 +1718,15 @@ class AppStore extends ChangeNotifier {
         );
       }
       refreshNotifs();
+      // v3.4（issue #96 第 3 条）：完成/失败与审批走同一条判据链路（decideAttention）。
+      // 只认插件「真结束」判定产出的通知，不在这里按 turn/end 自己弹。
+      if (n is Map) {
+        final event = completionAttentionFromNotify(
+          n,
+          source: api.notificationScope,
+        );
+        if (event != null) onAttentionEvent?.call(event);
+      }
       return;
     }
     if (type == 'mobile/frame') {

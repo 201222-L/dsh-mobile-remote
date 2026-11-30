@@ -311,8 +311,8 @@
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/m/api/catalog` | 模型目录 + 推理强度 + 权限预设 + Agent 预设（全部枚举，一次拉取） |
-| GET | `/m/api/session-config` | 当前会话配置（模型/推理强度/权限/预设） |
-| POST | `/m/api/session-config` | 更新当前会话配置 |
+| GET | `/m/api/session-config` | 当前会话配置（模型/推理强度/权限/预设/智能体团队） |
+| POST | `/m/api/session-config` | 更新当前会话配置（含 `teamEnabled`，v3.4） |
 | POST | `/m/api/sessions` | 新建会话（preset 参数） |
 | GET | `/m/api/notifications` | 通知列表（未读/已读） |
 | POST | `/m/api/notifications/read` | 标记已读（单条/全部） |
@@ -392,12 +392,15 @@
     "provider": "openai-codex",
     "model": "gpt-6-luna",
     "reasoningEffort": "low",
-    "permissionPreset": "workspace-write"
+    "permissionPreset": "workspace-write",
+    "teamMode": { "supported": true, "enabled": false, "tasks": 0, "source": "projection" }
   }
 }
 ```
 
 模型身份与强度读取自 `session/control` 的 `modelSelection.next`（待生效选择），不是可能滞后的 `lastUsed`。内核可能把省略的 effort 具体化为模型默认值，因此返回 `low` 不代表用户曾显式选择了 `low`。
+
+`config.teamMode`（v3.4）是**可空**的：只有宿主同时具备 `ctx.agentTeams.setEnabled` 与 `agentTeam` 投影时才有对象，否则为 `null`，客户端必须隐藏开关而不是显示一个点不动的假开关。字段语义、`source` 取值与休眠会话折叠规则见 §6.29。
 
 ### 6.4 POST /m/api/session-config
 
@@ -411,6 +414,7 @@
 
 - `permissionPreset` 为 `danger-full-access` 时 `confirmDanger` 必须为 `true`，否则 `400 { "error": "risk-confirmation-required" }`（与 PC 端 Full access 需显式确认风险一致）。
 - 权限写入走 PC 端同一路径（`permission/preset` + sandbox/approval 旋钮事件）。
+- `teamEnabled`（v3.4）为布尔值，切换**根会话**的智能体团队模式；休眠会话会先走与 `/send` 相同的恢复路径，恢复失败返回 `409 session-not-live`。语义、`config.teamMode` 字段与错误码见 §6.29。
 - 模型选择会产生内核 `model/selection` 事件；`404 session-not-found` 通常表示会话不存在——但**请求带 `permissionPreset` 时，休眠（未挂载）会话也会 404**：权限预设需要本地 Session 对象才能 `applyPermissionPreset`，无法像模型/强度那样经内核 `selectModel` 对持久化会话生效（2026-10-04 补充）。
 ### 6.5 POST /m/api/sessions（新建会话）
 
@@ -461,7 +465,7 @@
 或 `{ "all": true }`。删除移动端通知镜像中的记录（不影响 PC 端自己的通知中心）；不设墓碑——后续新事件仍会正常生成新通知。删除后经 SSE 广播 `notifications/changed` 帧，客户端刷新列表与未读角标。响应 `200 { "ok": true }`。
 ### 6.7c POST /m/api/respond（v2.3，问询/审批弹窗）
 
-回答内核人类问询（`ask_user_question` 工具）或权限审批。插件经 `apiProxy.respond` 回写，**与 PC 端 GUI 完全同一 pending 通道与校验**（`matchesQuestions`、审批决策等由内核把关）：
+回答内核人类问询（`ask_user_question` 工具）或权限审批。插件把应答投给内核 `approval/request`·`user-questions/request` 瀑布（插件注册的 answerer），**与 PC 端 GUI 完全同一 pending 通道与校验**（`matchesQuestions`、审批决策等由内核把关）：
 
 **问询**（`kind: "question"`，answers 顺序与提问一致、每问必答）：
 
@@ -1998,3 +2002,59 @@ retry-after: 5
 - 连接被服务端驱逐后按正常重连逻辑重连即可（旧记录已被摘除，重连不会放大配额）。
 
 > 验证：`test/issue131-sse-connections.test.mjs`（名额未满/满额无候选 503 + Retry-After/满龄驱逐最旧/二次驱逐/诊断摘要与 runtime.metrics/驱逐日志不含重复 close）、`test/sse-connections.test.mjs`（stalled 判定、候选年龄门槛、stalled > 同 clientId > 同 IP > 最旧、每次最多 1 条、over-capacity、统计）。
+
+### 6.29 智能体团队（Team）模式（v3.4，对齐 PC 端模型菜单）
+
+> 宿主 `0.2.1-rc.2`+ 的 `@deepseek-ai/dsh-agent-team` 把「使用智能体团队」做成**根会话级**选择：开关写在根会话日志的必读事件 `team/mode` 里，选择控制整棵子代理树的任务工具与 Team 提示词。插件只做**透出 + 透传**，不自己实现 Team，也不在 App 侧按 `turn/end` 或子代理事件猜测。
+
+**能力位（`/m/api/bootstrap` 与 SSE `hello` 的 `capabilities`，同判据同形状）**
+
+```json
+{ "teamMode": { "supported": true, "readable": true, "writable": true } }
+```
+
+- `readable` = 宿主注册了 `agentTeam` 会话投影（`sessionProjections.registrations.has("agentTeam")`）；
+- `writable` = 宿主存在 `ctx.agentTeams.setEnabled`；
+- `supported = readable && writable`。**只有一边时 `supported=false`**：只有投影读不到就点不动，只有服务读不到当前值，都会让 App 渲染假开关。
+- 旧插件不下发该键 → 新 App 一律隐藏入口（不按插件版本号推断）。
+
+**读：`config.teamMode`（`GET /m/api/session-config`）**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `supported` | boolean | 恒为 `true`（对象只在支持时出现） |
+| `enabled` | boolean | 根会话当前选择 |
+| `tasks` | int | 任务板上**未删除**任务数（已完成/进行中/待处理都算） |
+| `failure` | string? | 投影报告的持久化失败（`agentTeam.failure`），有值时任务板可能停在最后一个有效状态 |
+| `source` | string | 值从哪来：`projection`（活会话）/ `event`（休眠会话折叠到显式 `team/mode`）/ `task-board`（休眠会话无显式选择，但历史任务使其视为开启） |
+
+- 活会话：读 `agentTeam` 投影，`enabled` 是内核回放日志后的权威值；
+- 休眠会话（`sessions.get` 未命中）：用与配置折叠**同一份** `readSession()` 事件折叠，规则与内核一致（无显式选择时，有未删除任务即视为开启），不再额外读一次日志；
+- 事件折叠失败（seeded 缺陷等）→ `teamMode` 保持 `null`，不冒充已关闭。
+
+**写：`POST /m/api/session-config { sessionId, teamEnabled }`**
+
+```json
+{ "sessionId": "session-abc", "teamEnabled": true }
+```
+
+- 走内核 `ctx.agentTeams.setEnabled(agent, enabled)`（与 PC 端 `remote.agentTeams.setEnabled` 同一方法），**不**直接追加 `team/mode` 事件；
+- 内核要求**活着的根 Agent**：休眠会话先走与 `/send`、`/commands` 同一条 `agents.resume` 路径（带折叠出的模型，避免恢复时静默降级），再切换；恢复不出来 → `409 session-not-live`；
+- 子代理会话由内核判定并拒绝（`TEAM_NOT_ROOT` 等错误码原样透传），App 侧也对 `parentSession` 非空的会话隐藏开关；
+- 响应体与 GET 同形（`{ ok, sessionId, config }`），切换后即可看到新的 `config.teamMode`。
+
+**错误码**
+
+| code | HTTP | 含义 |
+|---|---|---|
+| `team-mode-unsupported` | 422 | 宿主未装/未启用 agent-team 插件（能力位 `supported=false`） |
+| `session-not-live` | 409 | 会话唤醒失败，先发一条消息再切换 |
+| `team-mode-failed` | 400/502 | 内核拒绝或持久化失败（`TEAM_*` 原码优先，`message` 已脱敏） |
+| `bad-request` | 400 | `teamEnabled` 不是布尔值 |
+
+**与 PC 端的行为差异（刻意）**
+
+- PC 端关闭 Team 且当前模型有 `lastUsed` 时会弹「关闭确认」浮层；移动端不弹第二层确认，改为开关 + 一行说明（`enabled` 从投影读，失败只回一个 toast）。这是交互取舍，不是契约差异。
+- 会话级模型/强度菜单在 App 里是**当前会话**的即时生效路径（新建草稿走 `NewSessionModelDraft`），团队开关同样即时生效，不进入新建草稿。
+
+> 验证：`test/team-mode.test.mjs`（能力位三态、投影归一、事件折叠与任务去重、活/休眠读、活/休眠写、422/400/409 与内核错误码透传）；文档 ↔ 实现由 `npm run check` 的契约门禁核对。

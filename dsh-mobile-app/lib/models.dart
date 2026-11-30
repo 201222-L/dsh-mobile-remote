@@ -496,12 +496,16 @@ class SessionConfig {
   final String? reasoningEffort;
   final String? permissionPreset;
   final String? agentPreset;
+
+  /// v3.4：智能体团队（Team）模式；宿主不支持时为 null（隐藏开关，不渲染假开关）。
+  final SessionTeamMode? teamMode;
   SessionConfig({
     this.model,
     this.provider,
     this.reasoningEffort,
     this.permissionPreset,
     this.agentPreset,
+    this.teamMode,
   });
   factory SessionConfig.fromJson(Map<String, dynamic> j) => SessionConfig(
     model: j['model'] as String?,
@@ -509,6 +513,45 @@ class SessionConfig {
     reasoningEffort: j['reasoningEffort'] as String?,
     permissionPreset: j['permissionPreset'] as String?,
     agentPreset: j['agentPreset'] as String?,
+    teamMode: j['teamMode'] is Map
+        ? SessionTeamMode.fromJson(
+            (j['teamMode'] as Map).cast<String, dynamic>(),
+          )
+        : null,
+  );
+}
+
+/// v3.4（对齐 PC 端模型菜单）：根会话的「智能体团队」选择与共享任务板规模。
+///
+/// 来源是插件 `/m/api/session-config` 的 `config.teamMode`：活会话读内核
+/// `agentTeam` 投影，休眠会话由插件折叠 `team/mode` 事件得出。
+class SessionTeamMode {
+  /// 根会话当前是否启用 Team。
+  final bool enabled;
+
+  /// 任务板上未删除的任务数（只用于副标题，不参与判据）。
+  final int tasks;
+
+  /// 投影报告的持久化失败原因（有值时任务板可能停在最后一个有效状态）。
+  final String? failure;
+
+  /// `projection` / `event` / `task-board`，仅用于诊断。
+  final String source;
+
+  const SessionTeamMode({
+    required this.enabled,
+    this.tasks = 0,
+    this.failure,
+    this.source = '',
+  });
+
+  factory SessionTeamMode.fromJson(Map<String, dynamic> j) => SessionTeamMode(
+    enabled: j['enabled'] == true,
+    tasks: j['tasks'] is int ? j['tasks'] as int : 0,
+    failure: j['failure'] is String && (j['failure'] as String).isNotEmpty
+        ? j['failure'] as String
+        : null,
+    source: j['source'] is String ? j['source'] as String : '',
   );
 }
 
