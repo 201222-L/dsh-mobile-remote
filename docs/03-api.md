@@ -976,14 +976,14 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 | 完整 ref，但引用已被删除（真 stale upstream） | `git show-ref --verify --quiet <upstream>` 退出码 **1** | 保留该分支，`tracking: null`、`ahead: 0`、`behind: 0` |
 | 完整 ref 存在，但不能 peel 到提交（上游是 blob/tree，或对象损坏） | `git rev-parse --verify <upstream>^{commit}` 非 0 | **`400 git-command-failed`（fail-closed，整表失败）** |
 | `show-ref --verify` 退出码不是 0/1（如 128：refs/对象损坏、仓库不可读） | —— | **`400 git-command-failed`（fail-closed）** |
-| 探测存在后、`rev-list` 之前引用消失，或计数不是两个非负安全整数 | 竞态 | **`400 git-command-failed`（fail-closed，绝不静默 0/0）** |
-| `for-each-ref` 记录本身非法（字段数不对、缺 record 终止符/多出 LF、非法 ref 名或 OID） | 在**任何** Git 探测之前校验 | **`400 git-command-failed`（fail-closed）** |
+| 探测存在后、`rev-list` 之前引用消失，或计数不是两个非负安全整数 | 竞态 / 越界输出 | **完整 `refs/` 路径**：`400 git-command-failed`（fail-closed，绝不静默 0/0）；**非 `refs/` 的 fork 兼容降级路径**：该错误被捕获，**该行**降级为 `null/0/0`（不整表失败） |
+| `for-each-ref` 记录本身非法（字段数不对、缺 record 终止符/多出 LF、非法 ref 名或 OID） | 在**任何** Git 探测之前校验 | **`400 git-command-failed`（fail-closed；仅内置 bundled provider，外部 provider 返回的行由服务层过滤）** |
 
 补充约定：
 
 - `ahead` / `behind` 来自 `rev-list --left-right --count <branch>...<upstream>`，均为非负整数；服务层再次夹到 `>= 0`。
 - `tracking` 是**显示用别名**：形如 `refs/remotes/<Git 自己的 %(upstream:short)>`，可能并不存在同名 ref（自定义 refspec）。**除上面「非 `refs/` 的 fork 兼容降级」路径外**，宿主的 Git 操作都用**完整 ref**；该降级路径用的是 Git 自己的 `%(upstream)` 原始串（同样不是显示别名）。显示别名绝不回喂给 Git，也不靠字符串裁剪重建。服务层还会校验它必须是 `refs/remotes/*` 且通过 ref 名白名单，否则置 `null`。
-- 列表不返回 `HEAD` 与 `refs/remotes/*/HEAD`；非法 ref 名/OID 的行被过滤（不是失败）。
+- 列表不返回 `HEAD` 与 `refs/remotes/*/HEAD`。非法行的处理分两层：**内置 bundled provider** 在任何 Git 探测之前校验 `for-each-ref` 分帧、ref 名与 OID，非法即 `400 git-command-failed`（整表失败）；**外部 provider** 返回的行由服务层过滤（`name`/`oid` 非法的行丢弃，不失败），`tracking` 必须是 `refs/remotes/*` 且通过 ref 名校验，否则置 `null`。
 - 错误码沿用 §6.19.9：`400 bad-request`（缺参）、`403 repository-not-authorized` / `workspace-not-allowed`、`404 session-not-found` / `not-git-repository`、`405 method-not-allowed`、`503 provider-incompatible`（provider 未实现 `branches()`）。
 
 > 验证：`test/upstream-git-tags-stale-tracking.test.js`（stale 上游只降级该行、非 refs 上游保留 fork 别名/计数、无上游与仅 merge 配置保持未跟踪、损坏对象与 blob 上游 fail-closed、分帧/ref 名非法在探测前失败、别名绝不作为 Git 操作数）。
