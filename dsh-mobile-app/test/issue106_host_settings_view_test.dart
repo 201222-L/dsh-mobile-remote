@@ -504,6 +504,8 @@ void main() {
       scrollable: find.byType(Scrollable).first,
       maxScrolls: 60,
     );
+    await tester.ensureVisible(entry);
+    await tester.pumpAndSettle();
     expect(entry, findsOneWidget);
     expect(find.text('电脑端设置（只读）'), findsOneWidget);
     expect(find.textContaining('只读查看当前电脑的 DSH 设置'), findsOneWidget);
