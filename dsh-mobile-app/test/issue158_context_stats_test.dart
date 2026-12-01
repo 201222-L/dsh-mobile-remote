@@ -985,9 +985,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('P2：A→B 切会话立即清空旧快照，迟到回应不得写回（世代隔离）', (
-    tester,
-  ) async {
+  testWidgets('P2：A→B 切会话立即清空旧快照，迟到回应不得写回（世代隔离）', (tester) async {
     final backend = _Backend();
     backend.statsResponses.addAll([
       _statsMissingToken(2400, 10), // A 会话 30%
@@ -1034,9 +1032,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('P2：pop 动画期间旧 sheet 的迟到回调不得写回（可观察请求已发出）', (
-    tester,
-  ) async {
+  testWidgets('P2：pop 动画期间旧 sheet 的迟到回调不得写回（可观察请求已发出）', (tester) async {
     // 首屏 30% 正常；sheet 刷新被 gate 扣住；切会话让 sheet 自身 maybePop()，
     // 在 pop 动画尚未结束时放行旧请求（80% 标记）。守卫必须拦住写回。
     final sheetGate = Completer<void>();
@@ -1048,7 +1044,10 @@ void main() {
       ]);
     final store = await _pumpChat(tester, backend);
     final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
-    expect(find.descendant(of: visual, matching: find.text('30%')), findsOneWidget);
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsOneWidget,
+    );
 
     await _openSheet(tester);
     final beforeSwitch = backend.statsCalls;
@@ -1105,9 +1104,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('P2：A→B→A 后旧 sheet 的迟到回调不得写回（sheet generation）', (
-    tester,
-  ) async {
+  testWidgets('P2：A→B→A 后旧 sheet 的迟到回调不得写回（sheet generation）', (tester) async {
     // 聊天页首屏请求（index 0）正常完成显示 30%；sheet 打开时的刷新（index 1）
     // 被 gate 扣住，A→B→A 之后才放行，响应带标记值 80%。
     // 旧回调若只比较 _mySessionId，A→B→A 会重新相等，80% 会被写回聊天页圆环。
@@ -1153,9 +1150,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('可观察：迟到 onSnapshot 确实发生且带标记值，但不得写回聊天页', (
-    tester,
-  ) async {
+  testWidgets('可观察：迟到 onSnapshot 确实发生且带标记值，但不得写回聊天页', (tester) async {
     // 证明 A→B→A 负例不是被 dispose/timeout 假阴性：用独立 sheet 的 spy
     // 断言请求真的发出、gate 放行后 onSnapshot 确实被调用并收到标记值。
     final gate = Completer<void>();
@@ -1181,7 +1176,11 @@ void main() {
     store.injectFrame({
       'type': 'session/event',
       'sessionId': _session,
-      'event': {'seq': 5, 'type': 'turn/end', 'data': {'turn': 1}},
+      'event': {
+        'seq': 5,
+        'type': 'turn/end',
+        'data': {'turn': 1},
+      },
     });
     await tester.pump(const Duration(milliseconds: 800));
     expect(backend.statsCalls, greaterThanOrEqualTo(2), reason: '刷新请求必须真的发出');
@@ -1191,18 +1190,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(callbackCount, greaterThan(before), reason: 'onSnapshot 必须真实发生');
     expect(lastSnapshot, isNotNull);
-    expect(lastSnapshot!.pressure?.percent, 80, reason: 'spy 必须收到标记值，证明迟到请求真的完成');
+    expect(
+      lastSnapshot!.pressure?.percent,
+      80,
+      reason: 'spy 必须收到标记值，证明迟到请求真的完成',
+    );
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('P2：切会话后旧占用不残留（_usage 与 _contextStats 同时清空）', (
-    tester,
-  ) async {
+  testWidgets('P2：切会话后旧占用不残留（_usage 与 _contextStats 同时清空）', (tester) async {
     final backend = _Backend();
     backend.statsResponses.addAll([_statsMissingToken(2400, 10)]);
     final store = await _pumpChat(tester, backend);
     final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
-    expect(find.descendant(of: visual, matching: find.text('30%')), findsOneWidget);
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsOneWidget,
+    );
 
     // 切到新会话（B 无数据）→ 必须显示未知，而不是 A 的 30%。
     backend.statsGate = Completer<void>();
@@ -1214,13 +1218,78 @@ void main() {
     store.notifyListeners();
     await tester.pump();
 
-    expect(find.descendant(of: visual, matching: find.text('30%')), findsNothing,
-        reason: '旧会话占用必须清空');
-    expect(find.descendant(of: visual, matching: find.text('上下文 --')), findsOneWidget);
+    expect(
+      find.descendant(of: visual, matching: find.text('30%')),
+      findsNothing,
+      reason: '旧会话占用必须清空',
+    );
+    expect(
+      find.descendant(of: visual, matching: find.text('上下文 --')),
+      findsOneWidget,
+    );
     backend.statsGate?.complete();
     backend.statsGate = null;
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  // ── #185 复审：44×44 命中区必须真正可命中 ──
+  // Flutter 命中测试不越过父容器边界：命中层不能只挂在 44×32 的壳里靠 top:-6 溢出，
+  // 否则矩形是 44×44、实际只有中间 44×32 能点。命中层必须叠在 composer 的
+  // Stack(clipBehavior: Clip.none) 上，且与圆环视觉横向对齐。
+  testWidgets('命中区 44×44 且横向完整覆盖圆环视觉', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, backend);
+    final trigger = find.byKey(const ValueKey<String>('context-stats-trigger'));
+    final visual = find.byKey(const ValueKey<String>('context-stats-visual'));
+    expect(trigger, findsOneWidget);
+    expect(visual, findsOneWidget);
+    final triggerRect = tester.getRect(trigger);
+    final visualRect = tester.getRect(visual);
+    expect(triggerRect.size, const Size(44, 44), reason: '命中区必须是 44×44');
+    expect(
+      triggerRect.left,
+      moreOrLessEquals(visualRect.left, epsilon: 0.01),
+      reason: '命中区左缘必须与圆环视觉对齐',
+    );
+    expect(
+      triggerRect.right,
+      moreOrLessEquals(visualRect.right, epsilon: 0.01),
+      reason: '命中区右缘必须与圆环视觉对齐',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('命中区上边缘点击能打开抽屉', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, backend);
+    final rect = tester.getRect(
+      find.byKey(const ValueKey<String>('context-stats-trigger')),
+    );
+    await tester.tapAt(Offset(rect.center.dx, rect.top + 2));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-percent')),
+      findsOneWidget,
+      reason: '触发区上边缘（超出 composer 行高的部分）必须可点开抽屉',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('命中区下边缘点击能打开抽屉', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, backend);
+    final rect = tester.getRect(
+      find.byKey(const ValueKey<String>('context-stats-trigger')),
+    );
+    await tester.tapAt(Offset(rect.center.dx, rect.bottom - 2));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-percent')),
+      findsOneWidget,
+      reason: '触发区下边缘必须可点开抽屉',
+    );
     expect(tester.takeException(), isNull);
   });
 }
