@@ -57,6 +57,8 @@
 | POST | `/m/api/subagents/interrupt` | 中断子代理（v2.7，`subagent.interrupt`） | 是 |
 | GET/POST | `/m/api/goal` | 当前目标 / 创建·暂停·继续·完成（v2.7，goal RPC 同源） | 是 |
 | GET/POST | `/m/api/commands` | 斜杠命令目录/执行（v2.8.0；v2.8.2 适配内核 0.1.1-rc.2 四参签名，服务缺失优雅降级） | 是 |
+| GET/HEAD | `/m/api/context-stats` | 会话上下文四块统计（pressure / breakdown / tokenUsage / timing，只读；缺块省略） | 是 |
+| GET/HEAD | `/m/api/host-settings` | 电脑端设置只读投影（宿主固定白名单 + 三层脱敏，永不写入） | 是 |
 
 ## 3. 端点详述（v1 既有端点）
 ### 3.1 GET /m/api/bootstrap
@@ -329,6 +331,8 @@
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
+| GET/HEAD | `/m/api/context-stats` | 会话上下文统计：pressure / breakdown / tokenUsage / timing（只读，缺块省略） |
+| GET/HEAD | `/m/api/host-settings` | 电脑端设置只读投影（固定白名单 + 三层脱敏，`writable` 恒为 `false`） |
 
 > **路径风格约定（v3.1.1，issue #5）**：`GET /m/api/directories?path=`、`POST /m/api/directories {path}` 与
 > `POST /m/api/sessions {cwd}` 的路径允许按客户端平台习惯传分隔符（Windows `\` / WSL·Linux·macOS `/`）；
@@ -2058,3 +2062,237 @@ retry-after: 5
 - 会话级模型/强度菜单在 App 里是**当前会话**的即时生效路径（新建草稿走 `NewSessionModelDraft`），团队开关同样即时生效，不进入新建草稿。
 
 > 验证：`test/team-mode.test.mjs`（能力位三态、投影归一、事件折叠与任务去重、活/休眠读、活/休眠写、422/400/409 与内核错误码透传）；文档 ↔ 实现由 `npm run check` 的契约门禁核对。
+
+### 6.30 GET|HEAD /m/api/context-stats（会话上下文统计，只读）
+
+> 只读端点：把宿主 `sessionProjections` 的四个**语义不同**的投影薄透出给 App。插件只读 `wire.view` 快照并稳定字段形状，**不**把 breakdown 相加成占用、**不**返回 prompt / 对话正文 / 工具定义，不写任何会话状态、不新增事件类型（ADR 0038）。
+
+**路由与方法**：`GET` / `HEAD`（`HEAD` 与 GET 同路由，响应体按 HEAD 语义省略）；其它方法 → `405 method-not-allowed`。
+
+**鉴权**：同 §1（除 `/m/api/qr-config` 外统一 token 闸门：`X-Mobile-Token` 或 `dsh_mobile_token` Cookie）。
+
+**查询参数**
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `sessionId` | string | 是 | 目标会话；缺失 → `400 bad-request`（detail `missing sessionId`） |
+
+**响应 200**
+
+```json
+{
+  "ok": true,
+  "sessionId": "session-abc",
+  "pressure": { "pressureTokens": 1000, "projectedTokens": 1200, "contextWindow": 8000, "percent": 15 },
+  "breakdown": { "systemTokens": 400, "toolsTokens": 600, "messageTokens": 800, "estimated": true },
+  "tokenUsage": { "uncachedInput": 100, "output": 50, "cacheRead": 300, "cacheWrite": 100, "cacheHitRate": 0.6 },
+  "timing": { "turns": 2, "steps": 4, "llmMs": 1000, "toolMs": 500, "ttftMs": 400, "decodeMs": 2000, "avgTtftMs": 200, "tps": 50 },
+  "sources": { "pressure": "provider", "breakdown": "heuristic", "tokenUsage": "provider", "timing": "session-stats" },
+  "asOfSeq": 42
+}
+```
+
+块级语义（每个字段只在**该块读取成功、且值是可展示的有限非负数**时出现；否则省略该字段或整块，绝不用 `0` 冒充）：
+
+| 块 | 字段 | 语义 |
+|---|---|---|
+| `pressure` | `pressureTokens` | 最近一次请求的 prompt 侧 token（provider 口径；不是会话累计） |
+| | `projectedTokens` | 会话投影占用（wire 值；与 `pressureTokens` 可能来自不同时刻，切换模型时短暂错配是已知边界） |
+| | `contextWindow` | 模型上下文窗口；仅 `>= 1` 时给出（`0`/负数/缺失视为未知） |
+| | `percent` | 占用锚点 `projectedTokens ?? pressureTokens`，仅当窗口有效、锚点存在且 `> 0` 时计算：`round(锚点 / 窗口 * 100)` 并夹在 `0..100`。**占用为 0 视为未知，不给 `percent`**（不回退成「0%」，也不退化成 100%） |
+| `breakdown` | `systemTokens` / `toolsTokens` / `messageTokens` / `estimated` | 三项是**相互独立的启发式估算**，不保证相加等于 `pressure`，不得归一化成占用；`estimated` 恒为 `true` |
+| `tokenUsage` | `uncachedInput` / `output` / `cacheRead` / `cacheWrite` | 本会话**累计** provider 桶（不是当前占用，不能当作圆环读数） |
+| | `cacheHitRate` | `cacheRead / (uncachedInput + cacheRead + cacheWrite)`；分母为 `0` 时**省略**该字段（不伪造 `0` 命中率） |
+| `timing` | `turns` / `steps` / `llmMs` / `toolMs` / `ttftMs` / `decodeMs` | 整份会话累计（不是每轮） |
+| | `avgTtftMs` | `ttftMs / ttftSteps`，仅 `ttftSteps > 0` |
+| | `tps` | `decodeTokens / (decodeMs / 1000)`，仅 `decodeMs > 0` |
+
+**降级与 cut 标注**
+
+- **按块独立读取与容错**：每块单独读一次 `sessionProjections.snapshot(session, [key])` 并各自 `try/catch`；某个 unit 的 `viewSchema` 抛错只省略该块，**不连坐**健康的 pressure/tokenUsage/timing。
+- `sources` 只列出**实际返回**的块（`pressure`→`provider`、`breakdown`→`heuristic`、`tokenUsage`→`provider`、`timing`→`session-stats`）；四块都缺失时整个 `sources` 省略。
+- `asOfSeq` 只在**四块都读取成功且 cut 相同**时给出；任一块失败或 cut 不一致时省略 `asOfSeq`，改用 `asOfSeqByBlock` 按块如实标注（如 `{"pressure":5,"tokenUsage":7}`），**不伪造统一的原子 cut**。
+- 四块都缺失（宿主没有 `sessionProjections`、或该会话尚无投影）→ `200 {"ok":true,"sessionId":…}`，只回 `ok`/`sessionId`，不返回 0 值冒充。
+- **只读 wire view**：实现读的是客户端可见投影（`snapshot().values`），**不**读 raw `tokenUsage` / `contextBreakdown` / `contextPressure`——raw 形状不同（`{totals,last}` / `{breakdown,…}`）且 raw `contextPressure` 没有 `projectedTokens`，回退会与 PC 端圆环口径不一致。
+
+**HTTP 错误码**
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | 缺 `sessionId` |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
+| 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
+| 404 | `session-not-found` | 会话不存在；宿主 `sessions` 服务不可用时同样返回该码（不单独区分 503） |
+| 405 | `method-not-allowed` | 非 GET/HEAD |
+| 429 | `rate-limited` | 口令失败次数超限（仅 authToken 启用时；响应带 `Retry-After` 头，见 §4） |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，不产生 `bad-token`。
+
+**只读语义**：不写会话、不写设置、不落盘、不改变事件流与轮次边界；响应只含计数与统计，不含 prompt / 正文 / 工具定义 / 文件路径。
+
+**旧宿主**：没有该端点（`404 not-found`）时，App 回退既有 `GET /m/api/usage` 的 `pressureTokens` + `contextWindow`，breakdown / timing 明确降级；**绝不**把会话累计 input/cache 之和当作占用（累计量会反复超过窗口，把圆环恒定显示成 100%）。
+
+> 验证：`test/context-stats-routes.test.mjs`（四块形状与 percent/缓存命中率/TTFT/TPS/来源/asOfSeq、缺块省略不返回 0、单块 viewSchema 抛错不连坐、cut 不一致改用 `asOfSeqByBlock`、0 占用与 0 billed 的省略语义、只读 wire view、404/400/405）、`dsh-mobile-app/test/issue158_context_stats_test.dart`（App 侧三 Tab、旧宿主回退与切会话隔离）。
+
+### 6.31 GET|HEAD /m/api/host-settings（电脑端设置只读投影）
+
+> 只读端点：把宿主 settings 的**固定白名单**项投影成 App 可渲染的只读列表。白名单只在宿主侧冻结（App 不保存副本、不拼路径、不猜 schema）；**响应里没有的项在 UI 上就是不可见**。本端点**永不写设置**（`writable` 恒为 `false`），不写日志、不回显原始值 / 路径 / 凭据。
+
+**路由与方法**：`GET` / `HEAD`；其它方法 → `405 method-not-allowed`。
+`HEAD` 返回 `200` + `cache-control: no-store`、**空响应体**（供 App 探测端点是否存在，不拉整页）。
+
+**鉴权**：同 §1（统一 token 闸门）。
+
+**响应 200（正常态）**
+
+```json
+{
+  "ok": true,
+  "supported": true,
+  "complete": true,
+  "reason": "",
+  "writable": false,
+  "whitelistVersion": 1,
+  "generatedAt": "2026-12-01T00:00:00.000Z",
+  "host": { "dshVersion": "0.2.2-rc.5", "pluginVersion": "3.3.1" },
+  "groups": [
+    { "id": "model-routing", "title": "模型与路由", "titleEn": "Model & routing" },
+    { "id": "permissions", "title": "权限与审批", "titleEn": "Permissions & approval" },
+    { "id": "session-agent", "title": "会话与代理", "titleEn": "Sessions & agents" }
+  ],
+  "namespaces": [
+    {
+      "ns": "agent-default-model",
+      "title": "默认模型",
+      "titleEn": "Default model",
+      "groupId": "model-routing",
+      "revision": 3,
+      "complete": true,
+      "reason": "",
+      "fields": [
+        {
+          "ns": "agent-default-model",
+          "groupId": "model-routing",
+          "title": "默认提供商",
+          "titleEn": "Default provider",
+          "keyPath": "provider",
+          "kind": "value",
+          "valueText": "deepseek",
+          "valueKind": "string",
+          "defaultText": null,
+          "baseText": null,
+          "hasDefault": false,
+          "source": "user",
+          "layers": { "user": true, "base": false, "schema": false }
+        }
+      ]
+    },
+    {
+      "ns": "web-search-deepseek",
+      "title": "联网搜索",
+      "titleEn": "Web search",
+      "groupId": "model-routing",
+      "revision": 2,
+      "complete": true,
+      "reason": "",
+      "fields": [
+        {
+          "ns": "web-search-deepseek",
+          "groupId": "model-routing",
+          "title": "API 密钥",
+          "titleEn": "API key",
+          "keyPath": "apiKey",
+          "kind": "secret",
+          "secretSet": true,
+          "source": "unknown",
+          "defaultText": null,
+          "baseText": null,
+          "layers": { "user": null, "base": null, "schema": false }
+        }
+      ]
+    }
+  ]
+}
+```
+
+**顶层字段**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ok` | boolean | 恒 `true`：降级也是 HTTP 200，用 `supported` / `complete` 区分，不是网络失败 |
+| `supported` | boolean | 宿主是否有能力做白名单投影；`false` 时 `namespaces` 为空数组，App 整页降级 |
+| `complete` | boolean | 是否所有白名单命名空间都投影成功；`false` 时页面级提示「部分设置不可用」 |
+| `reason` | string | 稳定原因码；`complete=true` 时为空串，否则是**首个**失败的稳定码（见下「降级原因码」） |
+| `writable` | boolean | **恒为 `false`**：本端点永不写设置（只读语义，不是「当前用户没有权限」） |
+| `whitelistVersion` | number | 白名单契约版本（字段语义变化时递增）；App 不据此推断字段是否存在 |
+| `generatedAt` | string | 响应生成时间（ISO 8601） |
+| `host` | object | `dshVersion` / `pluginVersion`：取不到时为空串（不猜） |
+| `groups[]` | array | 视觉分组 `{id,title,titleEn}`，只分组、不新增可展示 key |
+| `namespaces[]` | array | 白名单命名空间；**该宿主上不存在的命名空间整段省略**（不算错误） |
+
+**namespace 字段**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ns` | string | 命名空间 id |
+| `title` / `titleEn` | string | 命名空间标题（宿主算好，App 不再猜 schema 标题） |
+| `groupId` | string | 所属 `groups[].id` |
+| `revision` | number \| null | 宿主设置的 revision；失败块为 `null` |
+| `complete` | boolean | 该命名空间是否投影成功；`false` 时 `fields` 为空数组 |
+| `reason` | string | 该命名空间的稳定失败原因码（成功为空串） |
+| `fields[]` | array | 白名单字段（见下） |
+
+**field 字段**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `kind` | string | `value`（可展示值）或 `secret`（**只给「已设置/未设置」**） |
+| `ns` / `groupId` / `title` / `titleEn` | string | 归属与固定标题（宿主侧冻结） |
+| `keyPath` | string | 白名单路径的展示形式（`*` 展开后的具体键，如 `providers.deepseek.displayName`） |
+| `valueText` | string | 仅 `kind=value`：擦除后的展示文本 |
+| `valueKind` | string | 仅 `kind=value`：`string` / `number` / `boolean` |
+| `boolValue` / `numberValue` | boolean / number | 仅对应 `valueKind` 时附带（便于直接渲染，不必再解析 `valueText`） |
+| `secretSet` | boolean | 仅 `kind=secret`：该 secret 槽位是否已设置；**永不带值、长度或前缀** |
+| `defaultText` / `baseText` / `hasDefault` | string \| null / string \| null / boolean | schema 默认值与 base 层值（同样过擦除器）；`hasDefault` 等价于 `defaultText != null` |
+| `source` | string | `user` / `base` / `default` / `unknown`（宿主缺 base/user 层时只能是 `unknown`） |
+| `layers` | object | `{user, base, schema}`：各层是否存在有效值；宿主缺该层时对应项为 `null`（不是缺失，而是「不知道」） |
+
+**降级原因码（全部 HTTP 200，稳定码，客户端按码映射文案，不回显原文）**
+
+页面级（`supported=false`，`namespaces` 为空）：
+
+| `reason` | 场景 |
+|---|---|
+| `whitelist-empty` | 白名单为空（插件装配异常/裁剪构建） |
+| `settings-service-missing` | 宿主没有 `settings` 服务 |
+| `settings-describe-unavailable` | 旧宿主只有 `get(ns)`、没有 `describe()`：无法保证三层脱敏 → 整页降级（不退回「只给 value」的半吊子实现） |
+| `settings-reader-missing` | 严格读取器未装配 |
+| `settings-describe-threw` | `describe()` 抛错 |
+| `settings-describe-shape-invalid` | `describe()` 返回形状漂移（非数组 / Proxy / 稀疏异常数组 / 行结构不认识） |
+| `projection-failed` | 投影自身抛错（整页降级，绝不返回半份数据） |
+
+命名空间级（`namespaces[].complete=false`，`fields=[]`，`reason` 为首个失败码）：`duplicate-namespace-inconsistent`、`settings-descriptor-invalid`、`settings-descriptor-without-value`、`settings-unreadable`、`settings-has-no-read-method`、`namespace-invalid`、`schema-unparsable`、`schema-unprovable`、`schema-budget-exceeded`、`settings-value-invalid`、`redaction-failed`、`duplicate-secret-path-conflict`、`secret-slot-missing`、`field-overlaps-secret`、`too-many-fields`、`path-too-deep`、`wildcard-overflow`、`shape-mismatch`、`path-expand-failed`、`settings-reader-unavailable`、`settings-get-threw`、`settings-snapshot-changed`，以及值擦除器的 `value-with-absolute-path` / `value-with-url` / `value-with-credential` / `value-with-connection-string` / `value-with-unsafe-key` / `value-too-long` / `value-not-scalar`。
+
+项级（不影响其它项、不算失败）：`path-not-declared` —— 白名单路径未在 schema 中逐段声明时**只隐藏该项**（schema 说没有、值里却有，绝不展示）。
+
+**脱敏与 fail-closed 边界**
+
+- 三层（`value` / `base` / 默认值）**都**过擦除器；任一层命中绝对路径、URL（含内嵌 userinfo）、连接串、凭据形态、超长文本或非标量值 → 该命名空间整段 fail-closed（**绝不部分打码**，前缀也可能泄露）。
+- dict 键同样过擦除器；单命名空间上限 200 项、通配展开上限 50 项、schema 访问预算 10000 次节点/边 —— 超限即 fail-closed，不截断后照常展示。
+- secret 只以槽位出现（`kind:"secret"` + `secretSet`），不回传密文、长度或前缀；`headers` / `baseURL` / `cwd` 一类字段**整段不列**（不进白名单）。
+- 白名单当前为 3 组 / 7 个命名空间（`agent-default-model`、`llm-pi-ai`、`web-search-deepseek`、`permission`、`agent-preset-registry`、`subagent`、`agent-loop`）/ 14 个字段，`whitelistVersion=1`。白名单只增不减地随插件版本演进，App 不缓存副本。
+
+**HTTP 错误码**
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
+| 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
+| 405 | `method-not-allowed` | 非 GET/HEAD（写操作没有入口，`writable` 恒 `false`） |
+| 429 | `rate-limited` | 口令失败次数超限（仅 authToken 启用时；响应带 `Retry-After` 头，见 §4） |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，本端点不产生 `bad-token`。
+
+**旧宿主**：端点不存在时返回 `404 not-found`（旧插件不注册该路径；非 GET/HEAD 才是 `405`）。App 把 `404`/`405` 都映射为 `endpoint-missing`（「当前电脑端不支持只读设置查看」）并整页降级；端点存在但能力缺失时走上表的 `supported:false` + `reason`（同样整页降级，不伪造设置项、不补默认值）。
+
+> 验证：`test/host-settings.test.mjs`（白名单投影、三层脱敏、嵌套 secret、默认值旁路、凭据/路径/URL 负例、重复 ns 与重复 secret 冲突、异常 Proxy/accessor、稳定原因码、`writable:false`）、`dsh-mobile-app/test/issue106_host_settings_model_test.dart` 与 `issue106_host_settings_view_test.dart`（App 侧解析、降级文案与只读渲染）。

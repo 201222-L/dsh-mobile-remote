@@ -15,6 +15,8 @@ import 'models.dart';
 import 'turn_tail.dart';
 import 'git_models.dart';
 import 'turn_outline.dart';
+import 'context_stats.dart';
+import 'host_settings.dart';
 
 /// issue #94：/workspace-image 返回的图片字节。
 class WorkspaceImageData {
@@ -1589,6 +1591,38 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
       ...(data['usage'] as Map<String, dynamic>? ?? {}),
       if (data['contextWindow'] != null) 'contextWindow': data['contextWindow'],
     };
+  }
+
+  /// 当前会话上下文四量统计（只读投影；issue #158）。
+  ///
+  /// 四块（pressure / breakdown / tokenUsage / timing）各自独立降级：
+  /// 宿主缺该块就省略字段，不返回 0 冒充。旧宿主无该端点 → 404，
+  /// 由调用方按"不支持"处理（回退 /usage 的 pressureTokens）。
+  Future<ContextStatsSnapshot> contextStats(String sessionId) async {
+    final data = await getJson(
+      '/api/context-stats?sessionId=${Uri.encodeQueryComponent(sessionId)}',
+      timeout: const Duration(seconds: 10),
+    );
+    return ContextStatsSnapshot.fromJson(data);
+  }
+
+  /// 电脑端 DSH 设置（只读；固定白名单在宿主侧冻结）。
+  ///
+  /// 本方法不做任何字段筛选、不猜 schema、不补默认值；响应里没有的项就是不可见。
+  /// 旧宿主没有该端点（404/405）→ `unsupported` 整页降级，不当网络失败。
+  Future<HostSettingsView> hostSettings() async {
+    try {
+      final data = await getJson(
+        '/api/host-settings',
+        timeout: const Duration(seconds: 12),
+      );
+      return HostSettingsView.fromJson(data);
+    } on ApiException catch (e) {
+      if (e.status == 404 || e.status == 405) {
+        return HostSettingsView.unsupported('endpoint-missing');
+      }
+      rethrow;
+    }
   }
 
   /// 移动端动作注册表（插件提供）。

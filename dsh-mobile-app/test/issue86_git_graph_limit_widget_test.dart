@@ -381,6 +381,8 @@ void main() {
     // 设置行 trailing 显示当前值（不是只在 sub 里）。
     expect(find.descendant(of: row, matching: find.text('5')), findsOneWidget);
 
+    // scrollUntilVisible 之后必须让布局稳定，否则 tap 可能打在滚动中间帧上。
+    await tester.pumpAndSettle();
     await tester.tap(row);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('git-graph-limit-5')), findsOneWidget);
