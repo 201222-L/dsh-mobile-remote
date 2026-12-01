@@ -2120,10 +2120,13 @@ retry-after: 5
 | HTTP | error 值 | 场景 |
 |---|---|---|
 | 400 | `bad-request` | 缺 `sessionId` |
-| 401 | `auth-required` / `bad-token` | 未提供凭证 / 口令错误（§1） |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
 | 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
 | 404 | `session-not-found` | 会话不存在；宿主 `sessions` 服务不可用时同样返回该码（不单独区分 503） |
 | 405 | `method-not-allowed` | 非 GET/HEAD |
+| 429 | `rate-limited` | 口令失败次数超限（仅 authToken 启用时；响应带 `Retry-After` 头，见 §4） |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，不产生 `bad-token`。
 
 **只读语义**：不写会话、不写设置、不落盘、不改变事件流与轮次边界；响应只含计数与统计，不含 prompt / 正文 / 工具定义 / 文件路径。
 
@@ -2283,9 +2286,12 @@ retry-after: 5
 
 | HTTP | error 值 | 场景 |
 |---|---|---|
-| 401 | `auth-required` / `bad-token` | 未提供凭证 / 口令错误（§1） |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
 | 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
 | 405 | `method-not-allowed` | 非 GET/HEAD（写操作没有入口，`writable` 恒 `false`） |
+| 429 | `rate-limited` | 口令失败次数超限（仅 authToken 启用时；响应带 `Retry-After` 头，见 §4） |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，本端点不产生 `bad-token`。
 
 **旧宿主**：端点不存在时返回 `404 not-found`（旧插件不注册该路径；非 GET/HEAD 才是 `405`）。App 把 `404`/`405` 都映射为 `endpoint-missing`（「当前电脑端不支持只读设置查看」）并整页降级；端点存在但能力缺失时走上表的 `supported:false` + `reason`（同样整页降级，不伪造设置项、不补默认值）。
 
