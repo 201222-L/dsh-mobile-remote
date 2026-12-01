@@ -57,6 +57,8 @@
 | POST | `/m/api/subagents/interrupt` | 中断子代理（v2.7，`subagent.interrupt`） | 是 |
 | GET/POST | `/m/api/goal` | 当前目标 / 创建·暂停·继续·完成（v2.7，goal RPC 同源） | 是 |
 | GET/POST | `/m/api/commands` | 斜杠命令目录/执行（v2.8.0；v2.8.2 适配内核 0.1.1-rc.2 四参签名，服务缺失优雅降级） | 是 |
+| GET/HEAD | `/m/api/skills` | 技能目录（会话 cwd 作用域；只下发 name/description/whenToUse/modelInvocable，缺失降级为 `unavailable`） | 是 |
+| GET/HEAD | `/m/api/git/tags` | 仓库 tag 列表（只读；annotated 元数据、非 commit 目标标注、最多 5000 条） | 是 |
 
 ## 3. 端点详述（v1 既有端点）
 ### 3.1 GET /m/api/bootstrap
@@ -329,6 +331,7 @@
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
+| GET/HEAD | `/m/api/skills` | 技能目录（只读；按会话 cwd 列举 user-invocable 技能，目录缺失降级为 `unavailable`） |
 
 > **路径风格约定（v3.1.1，issue #5）**：`GET /m/api/directories?path=`、`POST /m/api/directories {path}` 与
 > `POST /m/api/sessions {cwd}` 的路径允许按客户端平台习惯传分隔符（Windows `\` / WSL·Linux·macOS `/`）；
@@ -823,6 +826,7 @@
 | GET | `/m/api/git/preview` | 单文件文本差异预览（有界） |
 | GET | `/m/api/git/files` | HEAD 已跟踪文件列表（v1.1.0 新增） |
 | GET | `/m/api/git/file-history` | 单文件提交历史（v1.1.0 新增） |
+| GET/HEAD | `/m/api/git/tags` | 仓库 tag 列表（只读，含 annotated 元数据；最多 5000 条） |
 
 #### 6.19.1 GET /m/api/git/capabilities
 
@@ -837,7 +841,8 @@
     "provider": "bundled",
     "features": {
       "repository": true, "branches": true, "graph": true, "commit": true,
-      "worktree": true, "preview": true, "refsDetail": true, "fileHistory": true
+      "worktree": true, "preview": true, "refsDetail": true, "fileHistory": true,
+      "tags": true
     }
   }
 }
@@ -855,6 +860,12 @@ v1.1.0 新增两个**相互独立**的能力位：
 
 - `refsDetail`：graph/commit 返回结构化 `refsDetail` / `tagsDetail`。宿主总是可以给出名称级结构（旧 provider 的原始 refs 字符串会被解析兜底），因此新宿主恒为 `true`。
 - `fileHistory`：`/git/files` 与 `/git/file-history` 可用。**只看当前生效的 provider**：external provider 必须自己实现 `files()` / `fileHistory()`；bundled provider 还要求其 Git subprocess 与工作区注册表可用。外部 provider 缺少新方法时该位为 `false`，宿主**不会**用 bundled 数据补齐 external 的 graph/commit 视图（两个端点返回 `503 provider-incompatible`）。
+
+独立能力位 `tags`（tag 列表）：
+
+- **判据是「当前生效 provider 是否实现 `refs()`」**，而不是版本号或仓库内容：`tags: true` 时 `/git/tags` 可用；`tags: false` 时 App 隐藏「标签」子 Tab，而不是首次打开时撞 `503 provider-incompatible`。
+- 该位与 `refsDetail` **相互独立**：`refsDetail` 可以由旧 provider 的 decoration 字符串兜底（恒 `true`），但 `/git/tags` 需要完整的 `refs()` 记录（含 annotated/tagger/非 commit 目标），无法用 decoration 合成。
+- 旧宿主缺少该字段时 App 按「不知道」处理（可尝试请求并按 503/404 降级），不得按 `contractVersion` 推断。
 
 #### 6.19.2 结构化引用：`refsDetail` / `tagsDetail`（graph 与 commit 共用）
 
@@ -894,11 +905,88 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 - **目标不是 commit 的 tag 不会出现在 graph/commit 的 `tagsDetail`**：它们不指向任何提交行，无法挂在某个提交上；provider 契约仍通过 `refs()` 暴露这些 tag（`hint: "non-commit-target"`）。`nested-tag` 因为最终解引用到提交而出现在对应提交的 `tagsDetail`；graph 行按名称级规则省略该 `hint`。
 - **失败降级**：annotated tag 元数据读不到时静默降级为「名字 + `annotated`」，不影响列表展示，不产生错误。
 
+#### 6.19.2b GET|HEAD /m/api/git/tags（只读 tag 列表）
+
+- **作用域与只读**：`sessionId` + `repositoryId`（与其它 Git 端点同一套绑定校验，跨会话/跨仓库 → `403 repository-not-authorized`）。实现只调用一次 `provider.refs()` 读取引用记录，**不** checkout、不改引用、不写仓库。
+- **方法与参数**：仅 `GET`/`HEAD`（其它方法 `405 method-not-allowed`）；`sessionId` 缺失 → `400 bad-request`（`sessionId is required`），`repositoryId` 缺失 → `400 bad-request`（`repositoryId is required`）。
+
+响应 200：
+
+```json
+{
+  "ok": true,
+  "repositoryId": "repo_…",
+  "tags": [
+    { "name": "refs/tags/v1.0.0", "shortName": "v1.0.0", "refOid": "…", "targetOid": "…",
+      "annotated": true, "peeled": true, "tagger": "Alice", "date": 1700000000, "subject": "Release v1.0.0" },
+    { "name": "refs/tags/nightly", "shortName": "nightly", "refOid": "…", "targetOid": "…",
+      "annotated": false, "peeled": false },
+    { "name": "refs/tags/blob-tag", "shortName": "blob-tag", "refOid": "…", "targetOid": null,
+      "annotated": false, "peeled": false, "hint": "non-commit-target" }
+  ],
+  "truncated": false
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `tags[].name` / `shortName` | string | 完整 ref 名（`refs/tags/*`）/ 去掉前缀的短名 |
+| `tags[].refOid` | string | 引用**直接指向**的对象 OID；annotated tag 为 tag 对象 OID，轻量 tag 为目标对象 OID |
+| `tags[].targetOid` | string \| null | **peel 后**的提交 OID；轻量 tag 满足 `targetOid == refOid`；目标不是 commit（blob/tree/不可 peel）时为 `null` |
+| `tags[].annotated` | bool | 是否为 annotated tag |
+| `tags[].peeled` | bool | 是否成功 peel 到提交（等价 `annotated && targetOid != null`）；轻量 tag 恒为 `false` |
+| `tags[].tagger` / `date` / `subject` | string? / number? / string? | 仅 annotated tag 提供：tagger 姓名（不含邮箱）、Unix 秒、tag subject |
+| `tags[].hint` | string? | 目标不是 commit 时为 `non-commit-target`（App 不提供「在图里定位」入口）；tag→tag→commit 的 `nested-tag` 只出现在 graph/commit 的 `tagsDetail`（见 §6.19.2） |
+
+- **上限与排序**：单次最多返回 **5000** 条；第 5001 条起丢弃并置 `truncated: true`（不静默截断、不失败）。返回按 `name` 升序。
+- **过滤**：`kind !== "tag"`、名字不在 `refs/tags/` 下、`shortName` 为空或含 NUL、`refOid` 不是合法 OID 的记录直接跳过（不报错）。
+- **非 commit 目标**：保留该 tag（名字仍可展示），`targetOid: null` + `hint: "non-commit-target"`；这类 tag 不会出现在任何提交行的 `tagsDetail` 里（§6.19.2），因此 App 只允许「复制名称」，不提供定位。
+- **点击定位**：复用 `POST /m/api/git/graph` 的 `all=true&focus=<targetOid>`（§6.26）；tag 本身不作为 tip/分支线，也不进入选择集。
+
+**能力位与错误**：
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | 缺 `sessionId` / `repositoryId` |
+| 401 | `auth-required` | 未鉴权（§1；实现只返回 `auth-required`，detail 为「访问口令未通过验证」） |
+| 403 | `repository-not-authorized` / `workspace-not-allowed` | `repositoryId` 与会话不匹配，或 cwd 不在已注册工作区 |
+| 404 | `session-not-found` / `not-git-repository` | 会话不存在 / cwd 不是 Git 仓库 |
+| 405 | `method-not-allowed` | 非 GET/HEAD |
+| 413 | `git-output-too-large` | `for-each-ref` 输出超过宿主 subprocess 上限（8 MiB，fail-closed，不返回半份列表） |
+| 503 | `provider-incompatible` | 当前生效 provider 未实现 `refs()`（同时 `features.tags=false`） |
+| 503 | `git-provider-unavailable` | provider 不可用或抛出宿主未知错误码 |
+| 504 | `graph-timeout` | refs 读取超过 20 s 截止时间 |
+
+> 旧宿主：`features.tags=false` 时 App 隐藏标签子 Tab；旧 App 忽略该字段与本节端点。
+
+> 验证：`test/upstream-git-tags-stale-tracking.test.js`（鉴权/405/400/403、轻量+annotated 目标、capability 位随 `refs()` 存在性、4999/5000/5001 截断、非 tag 行跳过、非 commit 目标 hint）。
+
 #### 6.19.3 GET /m/api/git/repository、GET /m/api/git/branches
 
 `repository` 响应：`{ ok, repositoryId, name, headOid?, currentBranch?, detached, empty }`。`headOid` 在空仓库省略；`currentBranch` 为 `refs/heads/*` 全名。
 
 `branches` 响应：`{ ok, repositoryId, branches: [{ name, displayName, oid, kind, current, tracking, ahead, behind }] }`，`kind` 为 `local` / `remote`，`name` 为完整 ref 名。
+
+**上游（tracking）降级语义：一条分支的坏上游不得拖垮整张列表**
+
+| 情形 | 判定 | 结果 |
+|---|---|---|
+| 分支没有上游，或 Git 无法把配置映射成 ref（窄 refspec、未知 remote、remote 缺 fetch refspec） | `%(upstream)` 与 `%(upstream:short)` 都为空 | **该行** `tracking: null`、`ahead: 0`、`behind: 0`；列表**继续成功**（显示级缺失 ≠ 列表失败） |
+| 上游不是完整 ref（自定义 refspec 产生 `ghost/main`、`MYUP`） | `%(upstream)` 不以 `refs/` 开头 | 用 **`%(upstream)` 原始串**（如 `ghost/main`、`MYUP`，不是显示别名）作为 `rev-list --left-right --count` 的操作数：成功 → 展示别名 `refs/remotes/<%(upstream:short)>` + 真实计数；失败 → **该行**降级为 `null/0/0`（这**不是**「真 stale」的证据，且不得因此让列表失败）。注意 Git DWIM 可能把这个裸名解析到同名的其它 ref |
+| 完整 ref，但引用已被删除（真 stale upstream） | `git show-ref --verify --quiet <upstream>` 退出码 **1** | 保留该分支，`tracking: null`、`ahead: 0`、`behind: 0` |
+| 完整 ref 存在，但不能 peel 到提交（上游是 blob/tree，或对象损坏） | `git rev-parse --verify <upstream>^{commit}` 非 0 | **`400 git-command-failed`（fail-closed，整表失败）** |
+| `show-ref --verify` 退出码不是 0/1（如 128：refs/对象损坏、仓库不可读） | —— | **`400 git-command-failed`（fail-closed）** |
+| 探测存在后、`rev-list` 之前引用消失，或计数不是两个非负安全整数 | 竞态 / 越界输出 | **完整 `refs/` 路径**：`400 git-command-failed`（fail-closed，绝不静默 0/0）；**非 `refs/` 的 fork 兼容降级路径**：该错误被捕获，**该行**降级为 `null/0/0`（不整表失败） |
+| `for-each-ref` 记录本身非法（字段数不对、缺 record 终止符/多出 LF、非法 ref 名或 OID） | 在**任何** Git 探测之前校验 | **`400 git-command-failed`（fail-closed；仅内置 bundled provider，外部 provider 返回的行由服务层过滤）** |
+
+补充约定：
+
+- `ahead` / `behind` 来自 `rev-list --left-right --count <branch>...<upstream>`，均为非负整数；服务层再次夹到 `>= 0`。
+- `tracking` 是**显示用别名**：形如 `refs/remotes/<Git 自己的 %(upstream:short)>`，可能并不存在同名 ref（自定义 refspec）。**除上面「非 `refs/` 的 fork 兼容降级」路径外**，宿主的 Git 操作都用**完整 ref**；该降级路径用的是 Git 自己的 `%(upstream)` 原始串（同样不是显示别名）。显示别名绝不回喂给 Git，也不靠字符串裁剪重建。服务层还会校验它必须是 `refs/remotes/*` 且通过 ref 名白名单，否则置 `null`。
+- 列表不返回 `HEAD` 与 `refs/remotes/*/HEAD`。非法行的处理分两层：**内置 bundled provider** 在任何 Git 探测之前校验 `for-each-ref` 分帧、ref 名与 OID，非法即 `400 git-command-failed`（整表失败）；**外部 provider** 返回的行由服务层过滤（`name`/`oid` 非法的行丢弃，不失败），`tracking` 必须是 `refs/remotes/*` 且通过 ref 名校验，否则置 `null`。
+- 错误码沿用 §6.19.9：`400 bad-request`（缺参）、`403 repository-not-authorized` / `workspace-not-allowed`、`404 session-not-found` / `not-git-repository`、`405 method-not-allowed`、`503 provider-incompatible`（provider 未实现 `branches()`）。
+
+> 验证：`test/upstream-git-tags-stale-tracking.test.js`（stale 上游只降级该行、非 refs 上游保留 fork 别名/计数、无上游与仅 merge 配置保持未跟踪、损坏对象与 blob 上游 fail-closed、分帧/ref 名非法在探测前失败、别名绝不作为 Git 操作数）。
 
 #### 6.19.4 GET /m/api/git/graph
 
@@ -983,16 +1071,18 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 | HTTP | error 值 | 场景 |
 |---|---|---|
 | 400 | `bad-request` | 缺 `sessionId` / `repositoryId` / `path`，`tips` 不是 JSON |
+| 400 | `git-command-failed` | Git 命令失败或输出格式非法（分帧/ref 名/OID 校验不通过）、上游引用损坏或无法 peel 到提交、分支计数非法/竞态 —— fail-closed，不返回半份数据 |
 | 400 | `invalid-oid` / `invalid-files-cursor` / `invalid-history-cursor` | 非法 OID / 文件分页游标 / 历史分页游标 |
 | 400 | `path-invalid` | `/git/file-history` 传入目录路径 |
 | 400 | `preview-invalid` | 预览参数非法 |
 | 400 | `graph-tip-invalid` / `graph-too-many-tips` | 非法 tip / 超过 5 个 tip |
-| 401 | `auth-required` / `bad-token` | 未鉴权（同 §1） |
+| 401 | `auth-required` | 未鉴权（同 §1；实现只返回 `auth-required`，不产生 `bad-token`） |
 | 403 | `repository-not-authorized` / `workspace-not-allowed` | 会话/仓库不匹配或路径不在已注册工作区 |
 | 404 | `session-not-found` / `not-git-repository` / `preview-file-not-found` | 会话不存在 / cwd 不是仓库 / 提交中无该文件 |
 | 409 | `graph-stale` / `graph-tip-invalid` | 快照或 tip 已变化 |
 | 413 | `git-output-too-large` | Git 输出超过宿主上限（graph/commit/preview 的输出、`/git/files` 的 HEAD 路径总表，均为 8 MiB 级） |
 | 503 | `git-provider-unavailable` / `provider-incompatible` | provider 不可用 / 旧 provider 不支持所需方法 |
+| 504 | `graph-timeout` | graph 或 `refs()` 读取超过宿主截止时间（25 s / 20 s） |
 
 #### 6.19.10 兼容与降级
 
@@ -2058,3 +2148,77 @@ retry-after: 5
 - 会话级模型/强度菜单在 App 里是**当前会话**的即时生效路径（新建草稿走 `NewSessionModelDraft`），团队开关同样即时生效，不进入新建草稿。
 
 > 验证：`test/team-mode.test.mjs`（能力位三态、投影归一、事件折叠与任务去重、活/休眠读、活/休眠写、422/400/409 与内核错误码透传）；文档 ↔ 实现由 `npm run check` 的契约门禁核对。
+
+### 6.30 GET|HEAD /m/api/skills（技能目录，只读）
+
+> 只读端点：把内核 `skills` 服务（或预设作用域的 skills 注册表）的 `list({cwd, scope})` 结果薄透出给 App，供斜杠菜单的「技能」分组使用。插件只做过滤与字段裁剪，**不**读技能正文、不读技能目录、不下发文件系统路径。
+
+**路由与方法**：`GET` / `HEAD`（HEAD 与 GET 同路由，响应体按 HEAD 语义省略）；其它方法 → `405 method-not-allowed`。
+
+**鉴权**：同 §1（统一 token 闸门）。
+
+**查询参数**
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `sessionId` | string | 是 | 目标会话；缺失 → `400 bad-request`（detail `sessionId-required`） |
+
+**响应 200（可用态）**
+
+```json
+{
+  "ok": true,
+  "skills": [
+    { "name": "grill-me", "description": "ask questions", "whenToUse": "before planning", "modelInvocable": true },
+    { "name": "review", "description": "review a diff", "modelInvocable": false }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `skills[].name` | string | 技能名（斜杠菜单里显示为 `/name`） |
+| `skills[].description` | string | 技能描述；缺失时为空串（字段恒在） |
+| `skills[].whenToUse` | string? | 适用场景提示；源数据为空时**整字段省略**（不是空串） |
+| `skills[].modelInvocable` | bool | 是否允许模型自行调用（渲染提示用） |
+
+- **只返回用户可调用的技能**：仅保留 `invocation.userInvocable === true` 的技能；模型专用技能不入列表。
+- **响应只含这四个字段**：技能的 `path`、正文、资源清单一律不下发（也不进日志）。App 不得假设存在 `path`/`cwdSource`/`reason` 等诊断字段——本端点刻意保持 fork 的响应形状，不新增诊断字段。
+- 顺序沿用宿主 `list()` 的返回顺序（插件不重排）。
+
+**目录作用域（cwd / scope 的解析顺序）**
+
+1. **cwd**：`agent.session.header.cwd` → `sessions.get(sessionId).header.cwd` → `process.cwd()`。
+   - 前两者取的是**不可变的会话 header**（不是可变的实时投影），同一会话每次调用都得到同一目录。
+   - `process.cwd()` 是旧宿主的兼容回退，**不**证明该目录等于会话项目目录；此时返回的技能可能来自宿主进程工作目录的技能集合。
+2. **注册表**：先尝试 `agentPresets.serviceFor(agent, "skills")`（预设作用域）；解析不到或抛错才回退全局 `skills` 服务。
+3. **scope**：`list({ cwd, scope: agent })` —— 传入目标会话自己的 agent，不传别的会话的实例。
+
+**会话解析**：优先取 live agent（`agents.get(sessionId)`）；取不到时按 `/commands` 的同一路径尝试恢复休眠会话（`resumeDormantAgent`）；仍然没有 → `404 session-not-found`（技能目录缺失本身不会走到这里）。
+
+**降级（一律 HTTP 200，不 5xx、不阻塞命令菜单）**
+
+| 场景 | 响应 |
+|---|---|
+| 宿主没有 `skills` 服务，或注册表没有 `list()` | `{"ok":true,"skills":[],"unavailable":true}` |
+| `list()` 抛错 / 返回后处理异常 | 同上；日志只写固定串 `mobile-remote: skills list unavailable`（**不带**错误原文，避免泄漏工作目录与技能路径） |
+| 预设作用域解析器抛错 | 静默回退全局 `skills` 服务（仍有技能就正常返回，不标 `unavailable`） |
+
+- `unavailable: true` 只表示「这次拿不到目录」，**不是**会话或端点不存在；App 应把「技能」分组暂时隐藏/置空，并对该会话做短 TTL 缓存后重试。
+- 正常响应不出现 `unavailable` 字段（或为 `false`）。
+
+**HTTP 错误码**
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | 缺 `sessionId` |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
+| 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
+| 404 | `session-not-found` | 会话不存在（live 与休眠恢复都取不到） |
+| 405 | `method-not-allowed` | 非 GET/HEAD |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，不产生 `bad-token`。
+
+**旧宿主**：没有该端点时返回 `404 not-found`；App 把该次请求当作可重试失败（技能分组不显示），命令菜单不受影响。旧宿主即使有会话但没有 `agentPresets` 服务，也会正常返回进程级技能目录（纯增量）。
+
+> 验证：`test/upstream-skills-endpoint.test.mjs`（只返回 user-invocable、四字段白名单、cwd 取自会话 header、缺失/抛错服务的 `unavailable` 降级且不泄漏错误文本、预设作用域优先与解析器抛错回退、休眠会话恢复、未知会话 404、缺参 400、POST 405、HEAD 放行、旧宿主无 `agentPresets` 仍可用）。
