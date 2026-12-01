@@ -948,7 +948,7 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 | HTTP | error 值 | 场景 |
 |---|---|---|
 | 400 | `bad-request` | 缺 `sessionId` / `repositoryId` |
-| 401 | `auth-required` / `bad-token` | 未鉴权（§1） |
+| 401 | `auth-required` | 未鉴权（§1；实现只返回 `auth-required`，detail 为「访问口令未通过验证」） |
 | 403 | `repository-not-authorized` / `workspace-not-allowed` | `repositoryId` 与会话不匹配，或 cwd 不在已注册工作区 |
 | 404 | `session-not-found` / `not-git-repository` | 会话不存在 / cwd 不是 Git 仓库 |
 | 405 | `method-not-allowed` | 非 GET/HEAD |
@@ -972,7 +972,7 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 | 情形 | 判定 | 结果 |
 |---|---|---|
 | 分支没有上游，或 Git 无法把配置映射成 ref（窄 refspec、未知 remote、remote 缺 fetch refspec） | `%(upstream)` 与 `%(upstream:short)` 都为空 | **该行** `tracking: null`、`ahead: 0`、`behind: 0`；列表**继续成功**（显示级缺失 ≠ 列表失败） |
-| 上游不是完整 ref（自定义 refspec 产生 `ghost/main`、`MYUP`） | `%(upstream)` 不以 `refs/` 开头 | 用 Git 自己的 short 作为 `rev-list --left-right --count` 操作数：成功 → 显示 fork 兼容别名 `refs/remotes/<short>` + 真实计数；失败 → **该行**降级为 `null/0/0`（这**不是**「真 stale」的证据，且不得因此让列表失败） |
+| 上游不是完整 ref（自定义 refspec 产生 `ghost/main`、`MYUP`） | `%(upstream)` 不以 `refs/` 开头 | 用 **`%(upstream)` 原始串**（如 `ghost/main`、`MYUP`，不是显示别名）作为 `rev-list --left-right --count` 的操作数：成功 → 展示别名 `refs/remotes/<%(upstream:short)>` + 真实计数；失败 → **该行**降级为 `null/0/0`（这**不是**「真 stale」的证据，且不得因此让列表失败）。注意 Git DWIM 可能把这个裸名解析到同名的其它 ref |
 | 完整 ref，但引用已被删除（真 stale upstream） | `git show-ref --verify --quiet <upstream>` 退出码 **1** | 保留该分支，`tracking: null`、`ahead: 0`、`behind: 0` |
 | 完整 ref 存在，但不能 peel 到提交（上游是 blob/tree，或对象损坏） | `git rev-parse --verify <upstream>^{commit}` 非 0 | **`400 git-command-failed`（fail-closed，整表失败）** |
 | `show-ref --verify` 退出码不是 0/1（如 128：refs/对象损坏、仓库不可读） | —— | **`400 git-command-failed`（fail-closed）** |
@@ -982,7 +982,7 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 补充约定：
 
 - `ahead` / `behind` 来自 `rev-list --left-right --count <branch>...<upstream>`，均为非负整数；服务层再次夹到 `>= 0`。
-- `tracking` 是**显示用别名**：形如 `refs/remotes/<Git 自己的 %(upstream:short)>`，可能并不存在同名 ref（自定义 refspec）。宿主的每一次 Git 操作都用**完整 ref**，绝不把别名回喂给 Git、也不靠字符串裁剪重建它。服务层还会校验它必须是 `refs/remotes/*` 且通过 ref 名白名单，否则置 `null`。
+- `tracking` 是**显示用别名**：形如 `refs/remotes/<Git 自己的 %(upstream:short)>`，可能并不存在同名 ref（自定义 refspec）。**除上面「非 `refs/` 的 fork 兼容降级」路径外**，宿主的 Git 操作都用**完整 ref**；该降级路径用的是 Git 自己的 `%(upstream)` 原始串（同样不是显示别名）。显示别名绝不回喂给 Git，也不靠字符串裁剪重建。服务层还会校验它必须是 `refs/remotes/*` 且通过 ref 名白名单，否则置 `null`。
 - 列表不返回 `HEAD` 与 `refs/remotes/*/HEAD`；非法 ref 名/OID 的行被过滤（不是失败）。
 - 错误码沿用 §6.19.9：`400 bad-request`（缺参）、`403 repository-not-authorized` / `workspace-not-allowed`、`404 session-not-found` / `not-git-repository`、`405 method-not-allowed`、`503 provider-incompatible`（provider 未实现 `branches()`）。
 
@@ -1076,7 +1076,7 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 | 400 | `path-invalid` | `/git/file-history` 传入目录路径 |
 | 400 | `preview-invalid` | 预览参数非法 |
 | 400 | `graph-tip-invalid` / `graph-too-many-tips` | 非法 tip / 超过 5 个 tip |
-| 401 | `auth-required` / `bad-token` | 未鉴权（同 §1） |
+| 401 | `auth-required` | 未鉴权（同 §1；实现只返回 `auth-required`，不产生 `bad-token`） |
 | 403 | `repository-not-authorized` / `workspace-not-allowed` | 会话/仓库不匹配或路径不在已注册工作区 |
 | 404 | `session-not-found` / `not-git-repository` / `preview-file-not-found` | 会话不存在 / cwd 不是仓库 / 提交中无该文件 |
 | 409 | `graph-stale` / `graph-tip-invalid` | 快照或 tip 已变化 |
@@ -2212,10 +2212,12 @@ retry-after: 5
 | HTTP | error 值 | 场景 |
 |---|---|---|
 | 400 | `bad-request` | 缺 `sessionId` |
-| 401 | `auth-required` / `bad-token` | 未提供凭证 / 口令错误（§1） |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
 | 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
 | 404 | `session-not-found` | 会话不存在（live 与休眠恢复都取不到） |
 | 405 | `method-not-allowed` | 非 GET/HEAD |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，不产生 `bad-token`。
 
 **旧宿主**：没有该端点时返回 `404 not-found`；App 把该次请求当作可重试失败（技能分组不显示），命令菜单不受影响。旧宿主即使有会话但没有 `agentPresets` 服务，也会正常返回进程级技能目录（纯增量）。
 
