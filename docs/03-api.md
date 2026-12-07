@@ -94,6 +94,7 @@
 - `urls`：按优先级排列——默认「局域网私有地址优先」（`10./192.168.x` → `172.16-31` → Tailscale CGNAT `100.64/10` → 其他），首个非 internal IPv4 在前，loopback 最后；**仅当机器上没有任何局域网私有地址时**，才把 Tailscale CGNAT 提到最前（issue #49，避免校园网/热点等场景选出不可达地址）；`port` 来自 `ctx.webServer.port`。v3.0.0：`lanBridge` 监听成功时首选地址为桥地址（`http://<IP>:<lanBridge.port>`，端口默认 3080），回环 webserver 地址仅作本机自连兜底。
 - `agents[].status`：`"running" | "idle"`（映射自 agent 状态与最近事件推断）。
 - `capabilities.turnOutline`：轮次大纲能力位（轮次导航）。宿主**真的注册了** `turnOutline` 投影单元、且投影感知观察面（`sessionQuery.observeSession`）可用时，返回 `{ "version": 1, "supported": true, "unloaded": true, "truncated": true }`——`unloaded` 表示未加载轮次也可跳转、`truncated` 表示超过体积上限会显式截断；否则返回 `{ "version": 1, "supported": false }`。**不按宿主版本号推断**：旧宿主/裁剪宿主显式声明不支持，App 据此退回「只用已加载轮次」的降级行为。SSE hello 的同名字段与该处**同判据、同形状**（见 §3.6 与 §6.18）。
+- `capabilities.hold`：手机端待办（提问/审批）等待上限。v3.2.4（issue #55）引入；**离线不超时方案** 起增加离线语义：`{ "version": 1, "onlineMs": 3600000, "offlineMs": 0, "offlineNoTimeout": true, "offlineTakeover": true }`。`onlineMs` 是在线 fail-close 上限（跟随 `pendingTimeoutMs`，默认 1 小时）；`offlineNoTimeout: true` 表示手机离线时**不按时间取消**提问/审批，此时 `offlineMs` 固定为 `0`——**0 = 无时间上限，不是立即取消**；App 读到 `offlineNoTimeout === true` 时不得展示「离线 5 分钟后取消」类倒计时/提示，缺该位（旧宿主）时保持旧行为。`offlineTakeover` 表示离线时手机侧是否仍建条目（由 `offlineHoldMs > 0` 决定；`false` = 离线一律交桌面 GUI）。离线条目靠结算 / 另一端先答 / Context 释放 / 容量逐出清理（见 §3.6 与 `docs/09-compatibility.md`）。bootstrap 与 SSE hello 同判据、同形状。
 - 未认证：`401`（见通用约定）。
 ### 3.2 POST /m/api/send
 **请求**
@@ -264,7 +265,7 @@
 | `turn/end` | `{ turn: number, reason: object }` |
 | 其他 | 保留 `type`、`seq` 和详情指针；调试模式展开无损数据 |
 
-**控制帧**：连接建立后立即 `data: {"type":"hello","serverTime":...,"capabilities":{"eventTimeline":{...},"turnOutline":{...}}}`；每 25s `: ping` 注释行。bootstrap 同样返回这两项能力；`turnOutline` 与 bootstrap 同判据、同形状（见 §6.18），客户端应按能力协商而不是按版本号猜测。
+**控制帧**：连接建立后立即 `data: {"type":"hello","serverTime":...,"capabilities":{"eventTimeline":{...},"turnOutline":{...},"hold":{...}}}`；每 25s `: ping` 注释行。bootstrap 同样返回这些能力；`turnOutline`、`hold` 与 bootstrap 同判据、同形状（见 §3.1、§6.18），客户端应按能力协商而不是按版本号猜测。
 **错误语义**：鉴权失败在连接建立阶段以 `401` HTTP 状态返回（EventSource 会触发 error 事件，客户端转登录态）。
 
 ### 3.6b SSE 帧类型汇总（v2.3+ 扩展）

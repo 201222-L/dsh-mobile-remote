@@ -276,19 +276,43 @@ test("双端竞速：没有桌面客户端（下游 unavailable）时仍等手�
 	}
 });
 
-// ───────── 4. 超时 fail-close：内核不会悬挂 ─────────
+// ───────── 4. 离线接管不设超时（离线不超时方案） ─────────
 
-test("离线超时：到点返回 rejected（超时自动拒绝），不把内核永远挂住", async () => {
+test("离线接管不设超时：offlineHoldMs 数值不再作为等待上限，条目留在结算前", async () => {
+	// 旧行为：offlineHoldMs=80 → 80ms 后 fail-close 成 rejected。
+	// 离线不超时方案：离线不 arm 任何定时器，80ms / 更久之后仍可应答。
 	const harness = createHarness({ config: { offlineHoldMs: 80, offlineAlsoDesktop: false } });
 	try {
-		const started = Date.now();
-		const outcome = await harness.approval()(approvalRequest(), async () => new Promise(() => {}));
-		const elapsed = Date.now() - started;
+		const pending = harness.approval()(approvalRequest(), async () => new Promise(() => {}));
+		await sleep(250); // 远超旧 offlineHoldMs=80ms
+		assert.equal(
+			(await diagnostics(harness)).checks.pendingApprovals,
+			1,
+			"离线条目不得再按 offlineHoldMs 超时取消",
+		);
 
-		// PR #59：超时结算从 unavailable 改为 rejected，用户能看到「超时自动拒绝」
+		const [approvalId] = await pendingApprovalIds(harness);
+		assert.ok(approvalId, "离线条目仍应能通过回放拿到 approvalId");
+		const answered = await respond(harness, "session-A", approvalId, "allowed-once");
+		assert.equal(answered.status, 200, `离线很久后仍应可应答：${JSON.stringify(answered.body)}`);
+		assert.equal(await pending, "allowed-once", "手机最终应答应结算条目（不是超时 rejected）");
+		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0);
+	} finally {
+		harness.clean();
+	}
+});
+
+test("offlineHoldMs=0：离线不接管，保持 v3.2.0「离线一律交桌面 GUI」行为", async () => {
+	const harness = createHarness({ config: { offlineHoldMs: 0, offlineAlsoDesktop: false } });
+	try {
+		let nextCalled = 0;
+		const outcome = await harness.approval()(approvalRequest(), async () => {
+			nextCalled += 1;
+			return "rejected";
+		});
+		assert.equal(nextCalled, 1, "offlineHoldMs=0 时不得接管，应放行桌面");
 		assert.equal(outcome, "rejected");
-		assert.ok(elapsed >= 60, `应按 offlineHoldMs 超时（实际 ${elapsed}ms）`);
-		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0, "超时后条目必须清空");
+		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0, "不建条目");
 	} finally {
 		harness.clean();
 	}
