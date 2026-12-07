@@ -19,9 +19,11 @@
  *     不是立即取消），bootstrap 与 SSE hello 同判据、同形状；
  *   - `offlineHoldMs > 0` 仅表示「允许离线接管」，数值不再作为等待上限；
  *     `offlineHoldMs === 0` 保留 v3.2.0「离线一律交桌面 GUI」。
- *   - 容量逐出（`PENDING_ENTRIES_MAX=200`）必须**原子结算**：审批 rejected、提问
- *     UserQuestionError 拒绝，并广播 resolved、清回放帧与 timer——不能只删 Map
- *     让 waterfall promise 永久悬挂（评审修正）。
+ *   - 容量逐出（`PENDING_ENTRIES_MAX=200`）按来源收尾：本地条目**原子结算**
+ *     （审批 rejected、提问 UserQuestionError，广播 resolved、清回放帧与 timer，
+ *     不能只删 Map 让 waterfall promise 永久悬挂）；`$events` 条目**只撤卡**
+ *     （resolved + outcome cancelled，零 `$events/result`），结算权归网关
+ *     （评审修正）。
  *   - dispose（插件卸载）只结算本地接管条目（`localTakeover`），`$events` 条目
  *     结算权归网关；本地 held 同样不得悬挂。
  *   - 本地问询身份带 `randomUUID()`：同一 session 同毫秒的两条不同问询不得互相覆盖。
@@ -497,8 +499,8 @@ test("容量逐出（离线审批）：第 201 条逐出最旧并 rejected，不
 		assert.equal(diag.checks.pendingFrames, 200, "回放帧必须与条目成对清理");
 		assert.match(
 			harness.logs.warn.join("\n"),
-			/待答条目超容量逐出（kind=approval[^）]*）→ 按结算语义收尾/,
-			"逐出日志必须说明按结算语义收尾",
+			/待答条目超容量逐出（kind=approval[^）]*）→ 本地条目结算/,
+			"逐出日志必须说明本地条目按结算语义收尾",
 		);
 		// 其余 200 条仍待答（没有被误结算）
 		const settledFlags = outcomes.map(() => ({ settled: false }));
@@ -715,8 +717,11 @@ test("dispose：$events 路径条目不被误结算（结算权归网关）", as
 		const settled = harness.rpcCalls.filter((call0) => call0.endpoint === "$events/result");
 		assert.equal(settled.length, 0, "dispose 不得替网关结算 $events 条目（不能误 rejected）");
 		const text = phone.chunks.join("");
-		assert.equal((text.match(/"type":"approval\/resolved"/g) ?? []).length, 0, "不得广播 $events 审批 resolved");
-		assert.equal((text.match(/"type":"question\/resolved"/g) ?? []).length, 0, "不得广播 $events 提问 resolved");
+		const resolvedApprovals = [...text.matchAll(/"type":"approval\/resolved"[^}]*?"outcome":"([^"]+)"/g)].map((m) => m[1]);
+		// 允许撤卡帧（outcome=cancelled）：插件卸载时手机卡片应消失；但绝不允许
+		// 把网关持有的请求结算成 rejected。
+		assert.deepEqual(resolvedApprovals, ["cancelled"], "外部条目只允许撤卡（cancelled），不得 rejected");
+		assert.equal((text.match(/"type":"question\/resolved"/g) ?? []).length, 1, "外部问询同样只撤卡");
 
 		diag = await diagnostics(harness);
 		assert.equal(diag.checks.pendingApprovals, 0, "本插件条目在 dispose 后清空（网关仍持有结算权）");
@@ -781,5 +786,87 @@ test("同毫秒同 session 的两条不同问询：两个条目都在，且各�
 	} finally {
 		harness.clean();
 		t.mock.timers.reset();
+	}
+});
+
+
+// ───────── 容量逐出不得误结算 $events 条目（评审修正 回归） ─────────
+//
+// 3fbb60d 的逐出对所有 entry 无条件 finishApproval/finishQuestion；`$events` 条目的
+// settle/reject 是网关桥接，于是第 201 条会主动结算/拒绝网关持有、桌面端仍可能处理
+// 的请求。修复后：`$events` 条目只撤卡（Map/回放/timer + resolved 广播），
+// 绝不调用 entry.settle/reject（零 `$events/result`）。
+
+test("容量逐出（$events 审批）：只向手机撤卡，绝不结算网关请求", async () => {
+	const harness = createHarness({ eventsReady: true });
+	try {
+		await waitForEventsReady(harness);
+		const phone = openPhone(harness);
+		await flush();
+
+		for (let i = 0; i < 201; i += 1) {
+			harness.pushFrame({
+				type: "waterfall",
+				event: "approval/request",
+				eventId: `evt-cap-ext-a-${i}`,
+				agentId: `session-cap-ext-a-${i}`,
+				request: { toolName: "write", callId: `call-ext-a-${i}`, reason: "events-cap" },
+			});
+			await flush();
+		}
+
+		const settled = harness.rpcCalls.filter((call0) => call0.endpoint === "$events/result");
+		assert.equal(settled.length, 0, "容量逐出不得结算/拒绝网关持有的 $events 审批");
+
+		const text = phone.chunks.join("");
+		const requestedIds = [...text.matchAll(/"type":"approval\/requested"[^}]*?"approvalId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.equal(requestedIds.length, 201, "201 次外部审批都应广播 requested");
+		const resolved = [...text.matchAll(/"type":"approval\/resolved"[^}]*?"approvalId":"([^"]+)"[^}]*?"outcome":"([^"]+)"/g)]
+			.map((m) => ({ id: m[1], outcome: m[2] }));
+		assert.deepEqual(resolved, [{ id: requestedIds[0], outcome: "cancelled" }], "手机必须收到最旧条目的撤卡帧（非网关结算）");
+
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 200, "外部条目同样受容量上限约束");
+		assert.equal(diag.checks.pendingFrames, 200, "撤卡后回放帧必须成对清理");
+		assert.match(harness.logs.info.join("\n"), /外部（\$events）待答条目撤卡（kind=approval/);
+		phone.destroy();
+	} finally {
+		harness.clean();
+	}
+});
+
+test("容量逐出（$events 提问）：只向手机撤卡，绝不 rejection 网关请求", async () => {
+	const harness = createHarness({ eventsReady: true });
+	try {
+		await waitForEventsReady(harness);
+		const phone = openPhone(harness);
+		await flush();
+
+		for (let i = 0; i < 201; i += 1) {
+			harness.pushFrame({
+				type: "waterfall",
+				event: "user-questions/request",
+				eventId: `evt-cap-ext-q-${i}`,
+				agentId: `session-cap-ext-q-${i}`,
+				request: { questions: [{ id: `q-${i}`, question: `外部问题 ${i}?`, options: [{ label: "A" }] }] },
+			});
+			await flush();
+		}
+
+		const settled = harness.rpcCalls.filter((call0) => call0.endpoint === "$events/result");
+		assert.equal(settled.length, 0, "容量逐出不得 result/rejection 网关持有的 $events 提问");
+
+		const text = phone.chunks.join("");
+		const requestedIds = [...text.matchAll(/"type":"question\/requested"[^}]*?"questionId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.equal(requestedIds.length, 201);
+		const resolvedIds = [...text.matchAll(/"type":"question\/resolved"[^}]*?"questionId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.deepEqual(resolvedIds, [requestedIds[0]], "手机必须收到最旧问询的撤卡帧");
+
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingQuestions, 200);
+		assert.equal(diag.checks.pendingFrames, 200);
+		phone.destroy();
+	} finally {
+		harness.clean();
 	}
 });
