@@ -22,6 +22,9 @@
  *   - 容量逐出（`PENDING_ENTRIES_MAX=200`）必须**原子结算**：审批 rejected、提问
  *     UserQuestionError 拒绝，并广播 resolved、清回放帧与 timer——不能只删 Map
  *     让 waterfall promise 永久悬挂（评审修正）。
+ *   - dispose（插件卸载）只结算本地接管条目（`localTakeover`），`$events` 条目
+ *     结算权归网关；本地 held 同样不得悬挂。
+ *   - 本地问询身份带 `randomUUID()`：同一 session 同毫秒的两条不同问询不得互相覆盖。
  *
  * 全部用例走 `$events` 不可用的 fallback 路径（`openWireStream` 抛错）——`$events`
  * 路径在线判据改进之后本就离线不 arm 超时，不在本 issue 改动范围。
