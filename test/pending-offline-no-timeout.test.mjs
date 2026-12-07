@@ -19,6 +19,9 @@
  *     不是立即取消），bootstrap 与 SSE hello 同判据、同形状；
  *   - `offlineHoldMs > 0` 仅表示「允许离线接管」，数值不再作为等待上限；
  *     `offlineHoldMs === 0` 保留 v3.2.0「离线一律交桌面 GUI」。
+ *   - 容量逐出（`PENDING_ENTRIES_MAX=200`）必须**原子结算**：审批 rejected、提问
+ *     UserQuestionError 拒绝，并广播 resolved、清回放帧与 timer——不能只删 Map
+ *     让 waterfall promise 永久悬挂（评审修正）。
  *
  * 全部用例走 `$events` 不可用的 fallback 路径（`openWireStream` 抛错）——`$events`
  * 路径在线判据改进之后本就离线不 arm 超时，不在本 issue 改动范围。
@@ -90,13 +93,26 @@ class FakeResponse extends EventEmitter {
  * 假宿主：`$events` 通道不可用（`openWireStream` 抛错）→ fallback / mobile 接管路径。
  * 这正是离线超时要修的降级路径。
  */
-function createHarness({ config = {} } = {}) {
+function createHarness({ config = {}, eventsReady = false } = {}) {
 	const routes = [];
 	const provided = new Map();
 	const handlers = new Map();
 	const logs = { info: [], warn: [], debug: [] };
 	const rpcCalls = [];
+	const framesQueue = [];
+	const effectCleanups = [];
+	let waiter = null;
 	let dispose;
+
+	const pushFrame = (frame) => {
+		if (waiter !== null) {
+			const resolve = waiter;
+			waiter = null;
+			resolve({ value: frame, done: false });
+			return;
+		}
+		framesQueue.push(frame);
+	};
 
 	const ctx = {
 		webServer: { host: "127.0.0.1", port: 43182, register(spec) { routes.push(spec); return () => {}; } },
@@ -112,7 +128,11 @@ function createHarness({ config = {} } = {}) {
 			handlers.get(event).push(handler);
 			return () => {};
 		},
-		effect(callback) { callback?.(); return () => {}; },
+		effect(callback) {
+			const cleanup = callback?.();
+			if (typeof cleanup === "function") effectCleanups.push(cleanup);
+			return () => {};
+		},
 		inject() {},
 		waterfall: async () => "unavailable",
 	};
@@ -122,8 +142,25 @@ function createHarness({ config = {} } = {}) {
 			rpcCalls.push({ endpoint, args: payload?.args, hasPeer: Boolean(peer?.principal), signal: Boolean(signal) });
 			return { ok: true, value: {} };
 		},
-		async dispatchRpc() { return { ok: true, value: undefined }; },
-		async openWireStream() { throw new Error("$events 不可用（本夹具模拟降级路径）"); },
+		async dispatchRpc(endpoint, payload) {
+			rpcCalls.push({ endpoint, args: payload?.args, dispatched: true });
+			return { ok: true, value: undefined };
+		},
+		async openWireStream(endpoint, payload, uplink, peer, signal) {
+			if (!eventsReady) throw new Error("$events 不可用（本夹具模拟降级路径）");
+			return (async function* stream() {
+				yield { type: "ready", clientId: "evt-client-1" };
+				for (;;) {
+					if (framesQueue.length > 0) { yield framesQueue.shift(); continue; }
+					const next = await new Promise((resolve) => {
+						waiter = resolve;
+						signal?.addEventListener?.("abort", () => resolve({ value: undefined, done: true }), { once: true });
+					});
+					if (next.done) return;
+					yield next.value;
+				}
+			})();
+		},
 	});
 	provided.set("connection", {
 		createPeer() {
@@ -141,9 +178,16 @@ function createHarness({ config = {} } = {}) {
 		route: (path) => routes.find((r) => r.path === path)?.handler,
 		approval: () => handlers.get("approval/request")?.[0],
 		question: () => handlers.get("user-questions/request")?.[0],
+		pushFrame,
 		logs,
 		rpcCalls,
-		clean() { dispose?.(); },
+		/** 模拟框架卸载：按注册顺序执行 effect cleanup（含 dispose 结算）。 */
+		clean() {
+			for (const fn of effectCleanups.splice(0)) {
+				try { fn(); } catch { /* 清理失败不掩盖测试断言 */ }
+			}
+			dispose?.();
+		},
 	};
 }
 
@@ -414,5 +458,325 @@ test("offlineHoldMs=0：离线不接管，保持 v3.2.0「离线交桌面」", a
 		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0, "不得建立手机侧条目");
 	} finally {
 		harness.clean();
+	}
+});
+
+
+// ───────── 容量逐出必须原子结算（评审修正） ─────────
+//
+// 缺陷：`evictOldestIfOverCapacity` 只 map.delete + dropAskReplay + clearTimeout，
+// 不 settle、不广播 resolved → waterfall promise 永久悬挂（agent 一直等），
+// 手机卡片消失且无法重放/再响应。下面四组用例锁「审批/提问 × 离线/在线」。
+
+const capacityApproval = (i) => ({
+	agent: { session: { id: `session-cap-a-${i}` } },
+	toolName: "write",
+	callId: `call-cap-a-${i}`,
+	reason: "capacity",
+});
+
+const capacityQuestion = (i) => ({
+	agent: { session: { id: `session-cap-q-${i}` } },
+	questions: [{ id: `q-${i}`, question: `问题 ${i}?`, options: [{ label: "A" }] }],
+});
+
+test("容量逐出（离线审批）：第 201 条逐出最旧并 rejected，不悬挂 waterfall", async () => {
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const outcomes = [];
+		for (let i = 0; i < 201; i += 1) {
+			outcomes.push(harness.approval()(capacityApproval(i), async () => new Promise(() => {})));
+		}
+
+		assert.equal(await outcomes[0], "rejected", "被逐出的审批必须按超时语义 rejected 结算");
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 200, "逐出后条目数必须回到上限");
+		assert.equal(diag.checks.pendingFrames, 200, "回放帧必须与条目成对清理");
+		assert.match(
+			harness.logs.warn.join("\n"),
+			/待答条目超容量逐出（kind=approval[^）]*）→ 按结算语义收尾/,
+			"逐出日志必须说明按结算语义收尾",
+		);
+		// 其余 200 条仍待答（没有被误结算）
+		const settledFlags = outcomes.map(() => ({ settled: false }));
+		outcomes.forEach((outcome, i) => {
+			outcome.then(() => { settledFlags[i].settled = true; }, () => { settledFlags[i].settled = true; });
+		});
+		await flush();
+		assert.equal(settledFlags.filter((flag) => flag.settled).length, 1, "只有最旧一条被逐出，其余条目保持待答");
+	} finally {
+		harness.clean();
+	}
+});
+
+test("容量逐出（离线提问）：连续 5 条超限都被拒绝，回放帧成对清理", async () => {
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const outcomes = [];
+		for (let i = 0; i < 205; i += 1) {
+			const held = harness.question()(capacityQuestion(i), async () => new Promise(() => {}));
+			held.catch(() => void 0); // 被逐出的条目会 reject，先挂处理器
+			outcomes.push(held.then(() => null, (err) => err));
+		}
+
+		for (let i = 0; i < 5; i += 1) {
+			const err = await outcomes[i];
+			assert.equal(err?.name, "UserQuestionError", `第 ${i} 条被逐出时必须 reject UserQuestionError`);
+			assert.match(String(err?.message), /dropped because too many pending questions/);
+		}
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingQuestions, 200, "连续超限 5 条后必须稳定在上限");
+		assert.equal(diag.checks.pendingFrames, 200, "5 条逐出的回放帧都必须清掉");
+		assert.equal(
+			(harness.logs.warn.join("\n").match(/待答条目超容量逐出（kind=question/g) ?? []).length,
+			5,
+			"容量循环必须连续处理多条超限",
+		);
+
+		// 重连回放不得再出现被逐出的卡（否则就是幽灵卡）
+		const phone = openPhone(harness);
+		await flush();
+		await flush();
+		const replayIds = [...phone.chunks.join("").matchAll(/"questionId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.equal(replayIds.length, 200, "回放帧必须只剩 200 条");
+		const evictedKeys = [...harness.logs.warn.join("\n").matchAll(/待答条目超容量逐出（kind=question key=([^ ]+) /g)]
+			.map((m) => m[1]);
+		assert.equal(evictedKeys.length, 5, "日志必须记录 5 次逐出的 key");
+		for (const key of evictedKeys) {
+			assert.ok(!replayIds.includes(key), `被逐出的条目 ${key} 不得出现在回放里（幽灵卡）`);
+		}
+		phone.destroy();
+	} finally {
+		harness.clean();
+	}
+});
+
+test("容量逐出（在线审批）：广播 approval/resolved 且清理被逐出条目的定时器", async () => {
+	// 用包装 setTimeout/clearTimeout 精确观察「在线 fail-close 定时器」是否被清：
+	// 只统计 delay === PENDING_TIMEOUT_MS（默认 60 分钟）的句柄，避免推送宽限等噪声。
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const holdTimers = new Set();
+	let holdTimerCleared = 0;
+	globalThis.setTimeout = (fn, ms, ...args) => {
+		const timer = realSetTimeout(fn, ms, ...args);
+		if (ms === 60 * 60_000) holdTimers.add(timer);
+		return timer;
+	};
+	globalThis.clearTimeout = (timer) => {
+		if (holdTimers.delete(timer)) holdTimerCleared += 1;
+		return realClearTimeout(timer);
+	};
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const phone = openPhone(harness);
+		await flush();
+
+		const outcomes = [];
+		for (let i = 0; i < 201; i += 1) {
+			outcomes.push(harness.approval()(capacityApproval(i), async () => new Promise(() => {})));
+		}
+
+		assert.equal(await outcomes[0], "rejected", "在线逐出同样必须 rejected 结算");
+		assert.equal(holdTimerCleared, 1, "被逐出条目的在线 fail-close 定时器必须被清理");
+
+		const text = phone.chunks.join("");
+		const requestedIds = [...text.matchAll(/"type":"approval\/requested"[^}]*?"approvalId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.equal(requestedIds.length, 201, "201 次请求都必须广播");
+		const resolvedIds = [...text.matchAll(/"type":"approval\/resolved"[^}]*?"approvalId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.deepEqual(resolvedIds, [requestedIds[0]], "必须为被逐出的最旧审批广播 resolved 帧");
+
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 200);
+		assert.equal(diag.checks.pendingFrames, 200);
+		phone.destroy();
+	} finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		harness.clean();
+	}
+});
+
+test("容量逐出（在线提问）：广播 question/resolved，最旧 promise 被拒绝", async () => {
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const phone = openPhone(harness);
+		await flush();
+
+		const outcomes = [];
+		for (let i = 0; i < 201; i += 1) {
+			const held = harness.question()(capacityQuestion(i), async () => new Promise(() => {}));
+			held.catch(() => void 0);
+			outcomes.push(held.then(() => null, (err) => err));
+		}
+
+		const err = await outcomes[0];
+		assert.equal(err?.name, "UserQuestionError", "在线逐出的提问必须 reject");
+		const text = phone.chunks.join("");
+		const requestedIds = [...text.matchAll(/"type":"question\/requested"[^}]*?"questionId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.equal(requestedIds.length, 201);
+		const resolvedIds = [...text.matchAll(/"type":"question\/resolved"[^}]*?"questionId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.deepEqual(resolvedIds, [requestedIds[0]], "必须为被逐出的最旧提问广播 resolved 帧");
+
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingQuestions, 200);
+		phone.destroy();
+	} finally {
+		harness.clean();
+	}
+});
+
+
+// ───────── dispose 必须结算本地瀑布，且不误结算 $events 条目（评审修正 第二处） ─────────
+
+const waitForEventsReady = async (harness) => {
+	for (let i = 0; i < 100; i += 1) {
+		const diag = await diagnostics(harness);
+		if (diag.checks?.remoteEvents === true) return;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	throw new Error("$events 未就绪");
+};
+
+test("dispose：本地接管审批/提问被结算（不悬挂），回放帧清空", async () => {
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const phone = openPhone(harness);
+		await flush();
+
+		const approvalHeld = harness.approval()(approvalRequest(), async () => new Promise(() => {}));
+		const questionHeld = harness.question()(questionRequest(), async () => new Promise(() => {}));
+		questionHeld.catch(() => void 0);
+		const questionSettled = questionHeld.then(() => null, (err) => err);
+		await flush();
+
+		let diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 1, "前提：本地审批条目已建立");
+		assert.equal(diag.checks.pendingQuestions, 1, "前提：本地提问条目已建立");
+		assert.equal(diag.checks.pendingFrames, 2, "前提：两条回放帧已写入");
+
+		// 模拟插件禁用/重载：effect cleanup 必须结算本地瀑布
+		harness.clean();
+
+		assert.equal(await approvalHeld, "rejected", "dispose 后本地审批必须 rejected，不能永久悬挂");
+		const err = await questionSettled;
+		assert.equal(err?.name, "UserQuestionError", "dispose 后本地提问必须 reject");
+		assert.match(String(err?.message), /plugin was unloaded/);
+
+		// finish* 会广播 resolved（清理顺序里审批 effect 先于连接销毁）
+		const text = phone.chunks.join("");
+		assert.equal((text.match(/"type":"approval\/resolved"/g) ?? []).length, 1, "必须广播审批 resolved");
+		assert.equal((text.match(/"type":"question\/resolved"/g) ?? []).length, 1, "必须广播提问 resolved");
+
+		// 条目与回放帧都已清空（诊断端点仍可调用：假 webServer 不注销路由）
+		diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 0, "dispose 后审批条目必须清空");
+		assert.equal(diag.checks.pendingQuestions, 0, "dispose 后提问条目必须清空");
+		assert.equal(diag.checks.pendingFrames, 0, "dispose 后回放帧必须清空");
+		phone.destroy();
+	} finally {
+		harness.clean();
+	}
+});
+
+test("dispose：$events 路径条目不被误结算（结算权归网关）", async () => {
+	const harness = createHarness({ eventsReady: true });
+	try {
+		await waitForEventsReady(harness);
+		const phone = openPhone(harness);
+		await flush();
+
+		harness.pushFrame({
+			type: "waterfall",
+			event: "approval/request",
+			eventId: "evt-dispose-a",
+			agentId: "session-events",
+			request: { toolName: "write", callId: "call-dispose", reason: "events" },
+		});
+		harness.pushFrame({
+			type: "waterfall",
+			event: "user-questions/request",
+			eventId: "evt-dispose-q",
+			agentId: "session-events",
+			request: { questions: [{ id: "q1", question: "选哪个？", options: [{ label: "A" }] }] },
+		});
+		await flush();
+		await flush();
+
+		let diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 1, "前提：$events 审批条目已建立");
+		assert.equal(diag.checks.pendingQuestions, 1, "前提：$events 提问条目已建立");
+
+		harness.clean();
+
+		const settled = harness.rpcCalls.filter((call0) => call0.endpoint === "$events/result");
+		assert.equal(settled.length, 0, "dispose 不得替网关结算 $events 条目（不能误 rejected）");
+		const text = phone.chunks.join("");
+		assert.equal((text.match(/"type":"approval\/resolved"/g) ?? []).length, 0, "不得广播 $events 审批 resolved");
+		assert.equal((text.match(/"type":"question\/resolved"/g) ?? []).length, 0, "不得广播 $events 提问 resolved");
+
+		diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingApprovals, 0, "本插件条目在 dispose 后清空（网关仍持有结算权）");
+		assert.equal(diag.checks.pendingQuestions, 0);
+		phone.destroy();
+	} finally {
+		harness.clean();
+	}
+});
+
+
+// ───────── 同毫秒同 session 的问询身份不得碰撞（评审修正 第三处） ─────────
+
+test("同毫秒同 session 的两条不同问询：两个条目都在，且各自可结算（key 不碰撞）", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const request1 = {
+			agent: { session: { id: "session-A" } },
+			questions: [{ id: "q1", question: "第一问？", options: [{ label: "A" }, { label: "B" }] }],
+		};
+		const request2 = {
+			agent: { session: { id: "session-A" } },
+			questions: [{ id: "q2", question: "第二问？", options: [{ label: "C" }, { label: "D" }] }],
+		};
+
+		// Date.now 被固定为同一毫秒：修复前两个 phoneKey 完全相同，第二条会覆盖第一条。
+		const held1 = harness.question()(request1, async () => new Promise(() => {}));
+		const held2 = harness.question()(request2, async () => new Promise(() => {}));
+		held1.catch(() => void 0);
+		held2.catch(() => void 0);
+		const settled1 = held1.then((value) => ({ value }), (err) => ({ err }));
+		const settled2 = held2.then((value) => ({ value }), (err) => ({ err }));
+		await flush();
+
+		const diag = await diagnostics(harness);
+		assert.equal(diag.checks.pendingQuestions, 2, "同毫秒两条不同问询必须各自建条目");
+		assert.equal(diag.checks.pendingFrames, 2, "两条回放帧都必须保留（不能被覆盖）");
+
+		const phone = openPhone(harness);
+		await flush();
+		await flush();
+		const questionIds = [...phone.chunks.join("").matchAll(/"questionId":"([^"]+)"/g)].map((m) => m[1]);
+		assert.equal(questionIds.length, 2, "必须回放两张不同身份的提问卡");
+		assert.notEqual(questionIds[0], questionIds[1], "同一 session 同毫秒的两个问询身份必须不同");
+
+		// 分别结算：任何一条都不能因身份碰撞而失去索引。
+		const answered1 = await respond(harness, {
+			sessionId: "session-A", kind: "question", questionId: questionIds[0],
+			answers: [{ id: "q1", selected: ["A"] }],
+		});
+		const answered2 = await respond(harness, {
+			sessionId: "session-A", kind: "question", questionId: questionIds[1],
+			answers: [{ id: "q2", selected: ["D"] }],
+		});
+		assert.equal(answered1.status, 200, `第一条应可结算：${JSON.stringify(answered1.body)}`);
+		assert.equal(answered2.status, 200, `第二条应可结算：${JSON.stringify(answered2.body)}`);
+		assert.deepEqual((await settled1).value, { answers: [{ id: "q1", selected: ["A"] }] }, "第一条 held 必须结算（不得悬挂）");
+		assert.deepEqual((await settled2).value, { answers: [{ id: "q2", selected: ["D"] }] }, "第二条 held 必须结算");
+		assert.equal((await diagnostics(harness)).checks.pendingQuestions, 0);
+		phone.destroy();
+	} finally {
+		harness.clean();
+		t.mock.timers.reset();
 	}
 });
