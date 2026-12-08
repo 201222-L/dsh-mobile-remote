@@ -1639,6 +1639,8 @@ class AppStore extends ChangeNotifier {
               Map<String, dynamic>.from(capabilities['toolCards'] as Map),
             )
           : const ToolCardsCapabilities();
+      // 待办等待上限能力位（bootstrap 与 hello 同判据、同形状）。
+      api.applyHoldCapabilities(capabilities);
       _emitChatEvent(ChatEvent(type: '_capabilities', data: {}));
       _setConnState('connected');
       _catchup();
