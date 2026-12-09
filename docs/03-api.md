@@ -382,6 +382,13 @@
 ```
 
 `models[].reasoning` 来自内核模型目录，只对该模型有效；没有该字段表示不支持显式强度。`reasoning.defaultEffort` 可以缺省，此时由提供商决定；`off` 是具体等级而不是“跟随默认”。顶层 `reasoningEfforts` 是历史上的跨模型并集，仅为兼容已发布接口保留；客户端必须按当前模型取能力，不能据此绘制或验证当前模型的按钮。`defaults.provider/model` 是部署默认模型，不是第一个活动会话上次使用的模型。目录通常缓存 15 秒；选择失败后的 `GET /m/api/catalog?refresh=1` 绕过缓存，以便重新展示该模型的最新能力。权限、Agent 预设来自对应宿主服务。
+
+**`modelsUnavailable`（0.2.3-alpha.4 端点迁移，纯增量字段）**：模型目录取不到时才出现，形状 `{ "code": "gateway/invocation-unavailable", "endpoint": "models/catalog" }`。
+
+- 背景：`0.2.3-alpha.4` 把内核端点 `session/modelCatalog` 改名为 `models/catalog`；旧客户端视图里这类失败会被吞成 **200 + `models: []`**（"暂无模型"），用户无法区分"端点用不了"和"没配模型"。插件改为按候选序探测（旧名优先，只对 `gateway/invocation-unavailable` 回退），并把最后一次失败原因随目录一起下发。
+- 语义：`code` 是内核错误码或 `model-catalog-failed`；`endpoint` 是最后一个尝试的端点（`untried` = 还没调用过）。成功时该字段**不出现**，旧客户端忽略它即可。
+- 归因入口：`/m/api/diagnostics` 的 `checks.hostCapabilities["models.catalog"]`（`ok` / `missing` / `drift`）、`checks.hostCapabilityReasons["models.catalog"]` 与 `checks.hostGeneration.modelsEndpoint`。
+
 ### 6.3 GET /m/api/session-config
 
 ```json
@@ -533,8 +540,11 @@
 环境诊断在 `checks` 下提供宿主兼容自检（ADR 0017，**纯增量字段，旧 App 忽略即可**）：
 
 - `checks.hostCapabilities`：逐项三态 `ok` / `drift` / `missing`。`drift` = 能力语义漂移（服务在、调用不报错、成员形状或实参语义已变）。包含 `jobs.callerShape`、`jobs.eventsApi`、`settings.read`、`gateway.wireStream`、`gateway.eventsPeer`（issue #34，0.2.1 的进程内 Peer 来源）、`permissionPresets.apply`、`permissionPresets.catalog`、`workspaceRegistry.stateWrite`。
+  - `models.catalog`（模型目录端点候选）：候选 `session/modelCatalog` → `models/catalog` 有一个成功应答为 `ok`；候选全被判 `gateway/invocation-unavailable` 为 `missing`；其它网关错误为 `drift`，原因码见下一条。
 - `checks.hostCapabilityReasons`：仅对 `drift` 项给出的允许清单原因码（如 `settings.read` 的 `settings-get-threw`；`gateway.eventsPeer` 的 `gateway-peer-source-missing`）。
+  - `models.catalog` 的取值：`models-endpoint-missing` / `models-arguments-invalid` / `models-result-invalid` / `models-rpc-unavailable`。
 - `checks.hostGeneration`：插件实际走到的代际路径——`jobsCaller`（`sessionId` / `agent`）、`settingsRead`（`describe` / `get`）、`wireStreamArgs`（`controlArg` / `legacyArg`）、`eventsPeer`（`createPeer` / `operatorPeer` / `legacy` / `none` / `unknown`）。
+  - `modelsEndpoint`：实际生效的模型目录端点（`session/modelCatalog` / `models/catalog` / `untried` = 本进程尚未调用 / `none` = 候选全不可用）；`modelsEndpointCandidates` 同时下发候选序列，便于核对插件在找哪些端点名。
 - `checks.remoteEvents` / `checks.approvalMode`：`$events` 双端审批通道是否就绪与实际生效的审批呈现策略。
 
 详见 `docs/09-compatibility.md` §2.5/§2.6。
