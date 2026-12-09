@@ -20,15 +20,12 @@ void main() {
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     await AppLog.instance.clear();
-    // warn 是默认级别就可见的；这里设 debug 只为同时收齐 debug 行做对照断言。
-    await AppLog.instance.setLevel(AppLogLevel.debug);
-  });
-
-  tearDown(() async {
-    await AppLog.instance.setLevel(AppLogLevel.info);
   });
 
   String logs() => AppLog.instance.lines.join('\n');
+
+  /// 上游 AppStore 只有一个当前问询槽位；用布尔断言替代 fork 的计数 getter。
+  int pendingQuestionCount(AppStore store) => store.pendingQuestion == null ? 0 : 1;
 
   test('收到 question/requested 但 sessionId 缺失 → warn，且说明无法归属',
       () {
@@ -110,7 +107,7 @@ void main() {
     );
     // 原有 debug 日志仍应存在（行为未变）
     expect(text, contains('question pending stored'));
-    expect(store.pendingQuestionCount, 1);
+    expect(pendingQuestionCount(store), 1);
   });
 
   test('反向日志不改变行为：帧仍按原逻辑入 pending', () {
@@ -127,6 +124,6 @@ void main() {
       },
     });
     // 缺 sessionId 时沿用原回退（store 当前会话/空串），条目数仍为 1
-    expect(store.pendingQuestionCount, 1);
+    expect(pendingQuestionCount(store), 1);
   });
 }

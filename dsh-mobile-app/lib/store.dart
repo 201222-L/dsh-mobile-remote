@@ -1768,10 +1768,10 @@ class AppStore extends ChangeNotifier {
         final frameSessionId =
             rawFrameSessionId is String ? rawFrameSessionId.trim() : '';
         if (frameSessionId.isEmpty) {
-          AppLog.instance.warn(
+          AppLog.instance.log(
             '[pending-question] question/requested 帧到达但 sessionId 缺失，无法归属会话：'
             'rpcId=${f['rpcId'] ?? ''} questionId=${f['questionId'] ?? ''} '
-            'storeSessionId=${sessionId ?? ''} epoch=${api.connectionEpoch} '
+            'storeSessionId=${sessionId ?? ''} '
             '⤷ 卡片不会显示在任何会话页（宿主侧应检查 broadcast 日志的 session 字段）',
           );
         }
