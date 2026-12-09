@@ -23,12 +23,15 @@
 | 图标主题化与圆形图标 | **已知缺口**：`mipmap-anydpi-v26` 未提供 `<monochrome>` 层，Android 13 主题图标不生效；未声明 `android:roundIcon`，圆形图标机型退化为方形。计划在后续版本补齐，不影响功能 |
 | Flutter 构建环境 | Flutter 3.35+（Dart SDK ^3.13） |
 | **DSH 0.2.3-alpha.4 端点迁移** | 上游把 `session/modelCatalog` 改名为 `models/catalog`（`0.2.3-alpha.4` 起旧名被删）。插件按 **ADR 0017** 以「候选序列 + 探测回退」适配：`session.models` 依次尝试 `session/modelCatalog`（旧名优先）与 `models/catalog`，**只有** `gateway/invocation-unavailable` 才换下一个候选，进程内只缓存正解。已核对的三代宿主端点表：`0.2.2-rc.5`（158 条，旧名）、`0.2.3-alpha.3`（167 条，旧名）、`0.2.3-alpha.4`（168 条，新名），夹具 `test/fixtures/host-endpoints.json` 与 `test/host-compat-023-*` 在 `node --test` 里钉住「每代宿主每个候选序列至少有一个端点存在」。离线契约覆盖，真宿主端到端未在本仓库 CI 覆盖（需 Node `^24.22.3 \|\| >=26.13.1`）。 |
+| **移动端路由准入（`webServer.register` 的 `auth`）** | DSH `0.2.3` 起命名路由的默认准入门槛是 `required`，手机端没有浏览器 Cookie/Peer，`/m/api/*` 与 `/m/qr.png` 会在宿主层被 401（纯文本 `unauthorized`，不是插件的 JSON 错误）。插件给这两条路由显式声明 `auth: "anonymous"`，准入交回插件自身（Host 白名单 / 访问口令 / 跨站校验 / 登录限流 / `qr.png` 回环围栏全不变）；`0.2.2-rc.5` 的 `register()` 只做 `Map.set`、忽略该字段，旧宿主行为不变 |
 
 **声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <0.3.0 || >=0.2.0-0 <0.2.0 || >=0.2.1-0 <0.2.1 || >=0.2.2-0 <0.2.2 || >=0.2.3-0 <0.2.3`。宿主 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility()` 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 判定（**prerelease 参与比较**），因此该范围同时覆盖 `0.1.x`、`0.2.0-rc.*`、`0.2.x` 正式版与 `0.2.3-alpha/rc.*` 预发布，而 `0.3.0+` 会被判为不兼容。上界**只用于声明可安装边界**，功能路径仍按能力探测（ADR 0017），不按版本号做功能门禁。
 
 注意两条判定通道语义不同：npm / pnpm 安装期的 peer 解析用默认 semver 语义，**预发布宿主必须在范围里显式出现**，所以每个 `0.2.N` 都带一条 `>=0.2.N-0 <0.2.N` 分支（运行时判定才开 `includePrerelease`）。`0.2.3-0` 分支就是为此而加：`0.2.3-alpha.3/alpha.4` 只被这条分支覆盖，裸 `<0.3.0` 上界不认预发布版本。
 
 本插件**不声明 `engines.node`**：DSH `0.2.3` 起要求 Node `>=24.22.3`，Node 版本过低时不会在 `npm install` 阶段被拦，而是由宿主启动时自己报错。
+
+**移动端路由准入（`auth`）**：DSH `0.2.3` 给 `webServer.register()` 的命名路由加了准入门槛，默认值是 `required`——`dsh-host-webserver` 的 `authPolicy(auth, request)` 在 `auth` 缺省时返回 `"required"`，随后按准入结论放行或直接回 401（纯文本 `unauthorized`，插件的 handler 根本不会被调用）。手机 App 不带浏览器 Cookie/Peer，因此本插件的两条路由（`/m/api` 前缀、`/m/qr.png` 精确，`path` 配置可改前缀）**显式声明 `auth: "anonymous"`**：DSH 层不再要求浏览器身份，准入由插件自己把关——Host 白名单（含 `trustedHosts`）、访问口令 + 登录限流、非 GET/HEAD 的跨站校验、`qr.png` 的 loopback 门禁全部保留。`0.2.2-rc.5` 的 `register()` 只是 `Map.set`、忽略该字段，所以对旧宿主既无行为变化、也不会报错。
 
 **快速自检**：手机 App → 设置 → 环境诊断。`services` 一节列出每个内核服务是否存在；**v3.1.3+ 看 `checks.approvalMode`**（生效策略）与 **`checks.remoteEvents`**（`true` = `$events` 双端呈现通道就绪，`false` = both 降级 mobile 或配置即 mobile/desktop）；`notes` 说明当前审批策略实际语义与**任何非全绿的宿主能力**。
 
