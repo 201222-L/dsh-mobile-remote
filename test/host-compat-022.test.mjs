@@ -41,3 +41,21 @@ test('declared DSH peer range and lock agree with supported host releases', () =
   }
   assert.equal(semver.satisfies('3.19.0', manifest.peerDependencies['@deepseek-ai/schemastery']), true);
 });
+
+// 0.2.3-alpha.3 起宿主把 schemastery 提到 `~3.20.0-alpha.N`（预发布），而 `>=3.18.1`
+// 按 npm 默认语义**不接受任何 3.20.0 预发布**——npm 装包会 ERESOLVE，pnpm（本仓库
+// 文档化路径）只告警但仍是不满足。修法与上面的 `dsh-*` peer 相同：加显式预发布分支。
+test('schemastery peer range accepts 3.20.0 prereleases while keeping the 3.18.1 lower bound', () => {
+  const range = manifest.peerDependencies['@deepseek-ai/schemastery'];
+  assert.equal(range, peerLock['@deepseek-ai/schemastery'], 'package.json and package-lock.json differ');
+  // 旧宿主仍可装
+  for (const version of ['3.18.1', '3.18.9', '3.19.0', '3.19.1']) {
+    assert.equal(semver.satisfies(version, range), true, `schemastery@${version} must stay installable`);
+  }
+  // 0.2.3-alpha.3（~3.20.0-alpha.2）/ alpha.4（~3.20.0-alpha.3）以及后续 rc/stable
+  for (const version of ['3.20.0-alpha.0', '3.20.0-alpha.2', '3.20.0-alpha.3', '3.20.0-rc.1', '3.20.0']) {
+    assert.equal(semver.satisfies(version, range), true, `schemastery@${version} must be accepted`);
+  }
+  // 下界仍守住：3.17.x 不可声明为满足
+  assert.equal(semver.satisfies('3.17.9', range), false, 'must keep the 3.18.1 lower bound');
+});
