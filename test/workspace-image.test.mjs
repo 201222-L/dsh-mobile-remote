@@ -10,7 +10,7 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { apply, openVerifiedWorkspaceImage } from "../lib/index.js";
+import { apply, openVerifiedWorkspaceImage, resolveSupportedImageType } from "../lib/index.js";
 
 const CONFIG = {
 	path: "/m", authToken: "1234567890123456", cookieName: "dsh_mobile_token",
@@ -24,6 +24,16 @@ const CONFIG = {
 // 真实 fd 校验依赖 Linux /proc/self/fd + O_NOFOLLOW；Windows/macOS 端点在
 // open 前 fail-closed 501。平台无关的注入 fs 用例仍全平台运行。
 const LINUX_FD_VERIFICATION = process.platform === "linux";
+
+// 端点级 200/415 断言必须真的读到字节，也就必须通过上面的 fd 校验；非 Linux 端点
+// 在 open 之前就 501（平台契约，不得伪造 200），这些断言在那里没有可执行对象。
+// 因此显式带理由跳过，而不是静默 `return`——审查者一眼能看出「不是删了覆盖」：
+// 判定逻辑本身由文件末尾 `resolveSupportedImageType` 用例在**所有平台**覆盖，
+// Linux 上的 200 正例 / 415 负例也一条不少地继续运行。
+const LINUX_HTTP_IMAGE_SKIP = LINUX_FD_VERIFICATION
+	? false
+	: "非 Linux：GET /workspace-image 按设计 501 image-verification-unavailable（依赖 O_NOFOLLOW + /proc/self/fd），"
+		+ "端点级的 content-type=200 与字节级 415 断言无执行对象；判定逻辑见末尾 resolveSupportedImageType 跨平台用例";
 
 const PNG_1X1 = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMBAF9Z2ZkAAAAASUVORK5CYII=",
@@ -485,7 +495,7 @@ test("非 Linux：GET /workspace-image 501 image-verification-unavailable（平�
 // magic 嗅探的目的就是不信任扩展名。日常里 `.png` 里装 JPEG 极常见（截图工具、
 // 浏览器另存、下载重命名、IM 转存）。既已用 magic 确认是受支持图片，就不能再因为
 // 扩展名不符而拒绝——但扩展名白名单与"嗅探必须成功"这两道安全边界一条不降。
-test("内容嗅探：.png 装 JPEG / .jpg 装 PNG → 200 + 按内容声明类型（不 415）", async () => {
+test("内容嗅探：.png 装 JPEG / .jpg 装 PNG → 200 + 按内容声明类型（不 415）", { skip: LINUX_HTTP_IMAGE_SKIP }, async () => {
 	const root = mkdtempSync(join(tmpdir(), "workspace-image-mismatch-"));
 	const cwd = join(root, "project");
 	mkdirSync(cwd, { recursive: true });
@@ -513,23 +523,82 @@ test("内容嗅探：.png 装 JPEG / .jpg 装 PNG → 200 + 按内容声明类�
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("负例：嗅探不出图片 / 扩展名不在白名单 → 仍 415（安全边界不降）", async () => {
+test("负例：扩展名不在白名单 → 415（读字节之前就拒绝，全平台可跑）", async () => {
+	// 放宽「扩展名与内容不符」后，白名单本身就是第一道安全边界：即便字节是真 PNG，
+	// .svg/.heic/.avif 照旧拒绝。这条检查位于 fd 校验之前，所以非 Linux 也走得到。
+	const root = mkdtempSync(join(tmpdir(), "workspace-image-ext-neg-"));
+	const cwd = join(root, "project");
+	mkdirSync(cwd, { recursive: true });
+	writeFileSync(join(cwd, "real-as-svg.svg"), PNG_1X1);
+	writeFileSync(join(cwd, "real-as-heic.heic"), PNG_1X1);
+	writeFileSync(join(cwd, "real-as-avif.avif"), PNG_1X1);
+	writeFileSync(join(cwd, "note.txt"), "hello");
+	const h = harness({ cwd });
+	try {
+		for (const name of ["real-as-svg.svg", "real-as-heic.heic", "real-as-avif.avif", "note.txt"]) {
+			const r = await request(h.route, `sessionId=s1&path=${encodeURIComponent(name)}`);
+			assert.equal(r.status, 415, `${name} 必须被拒绝`);
+			assert.equal(r.json.error, "unsupported-image-type");
+		}
+	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
+});
+
+test("负例：嗅探不出图片 → 仍 415（安全边界不降；需读字节 → 仅 Linux）", { skip: LINUX_HTTP_IMAGE_SKIP }, async () => {
 	const root = mkdtempSync(join(tmpdir(), "workspace-image-mismatch-neg-"));
 	const cwd = join(root, "project");
 	mkdirSync(cwd, { recursive: true });
 	// 非图片内容改成 .png：嗅探失败，必须拒绝（不得因放宽而放行）。
 	writeFileSync(join(cwd, "not-image.png"), Buffer.from("this is definitely not an image payload"));
-	// 真图片但扩展名不在白名单：仍拒绝。
-	writeFileSync(join(cwd, "real-as-svg.svg"), PNG_1X1);
-	writeFileSync(join(cwd, "real-as-heic.heic"), PNG_1X1);
 	const h = harness({ cwd });
 	try {
 		const fake = await request(h.route, `sessionId=s1&path=${encodeURIComponent("not-image.png")}`);
 		assert.equal(fake.status, 415);
 		assert.equal(fake.json.error, "unsupported-image-type");
-		for (const name of ["real-as-svg.svg", "real-as-heic.heic"]) {
-			const r = await request(h.route, `sessionId=s1&path=${encodeURIComponent(name)}`);
-			assert.equal(r.status, 415, `${name} 必须被拒绝`);
-		}
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
+});
+
+// ── 内容嗅探判定：跨平台单测（所有平台都运行）─────────────────────────────────
+//
+// 上面两条需要 fd 校验的端点用例在非 Linux 只能跳过（端点按设计 501），所以 PR #109
+// 引入的判定逻辑在这里逐条覆盖：扩展名白名单 → magic 嗅探 → 「以内容为准」。
+// 这是 Windows/macOS 上唯一能验证该逻辑的地方，删掉就等于非 Linux 平台零覆盖。
+const GIF_1X1 = Buffer.concat([Buffer.from("GIF89a"), Buffer.from([1, 0, 1, 0, 0, 0, 0, 0])]);
+const WEBP_1X1 = Buffer.concat([
+	Buffer.from("RIFF"), Buffer.from([0, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.alloc(8),
+]);
+
+test("resolveSupportedImageType：扩展名与内容不符 → 以内容为准 + mismatch 标记", () => {
+	// 日常来源：截图工具 / 浏览器另存 / 下载重命名 / IM 转存。
+	assert.deepEqual(resolveSupportedImageType(".png", parsableJpeg(4, 3)), { contentType: "image/jpeg", mismatch: true });
+	assert.deepEqual(resolveSupportedImageType(".jpg", PNG_1X1), { contentType: "image/png", mismatch: true });
+	assert.deepEqual(resolveSupportedImageType(".jpeg", PNG_1X1), { contentType: "image/png", mismatch: true });
+	assert.deepEqual(resolveSupportedImageType(".png", GIF_1X1), { contentType: "image/gif", mismatch: true });
+	assert.deepEqual(resolveSupportedImageType(".gif", WEBP_1X1), { contentType: "image/webp", mismatch: true });
+});
+
+test("resolveSupportedImageType：扩展名与内容一致 → 不带 mismatch（不制造噪音）", () => {
+	for (const [extension, bytes, contentType] of [
+		[".png", PNG_1X1, "image/png"],
+		[".jpg", parsableJpeg(), "image/jpeg"],
+		[".gif", GIF_1X1, "image/gif"],
+		[".webp", WEBP_1X1, "image/webp"],
+	]) {
+		assert.deepEqual(resolveSupportedImageType(extension, bytes), { contentType, mismatch: false }, extension);
+	}
+});
+
+test("resolveSupportedImageType：扩展名白名单外 → null（放宽不一致不放宽白名单）", () => {
+	for (const extension of [".svg", ".heic", ".avif", ".txt", ""]) {
+		assert.equal(resolveSupportedImageType(extension, PNG_1X1), null, `扩展名 ${extension || "(空)"} 必须被拒绝`);
+	}
+	// 大小写：调用方传的是服务端 extname().toLowerCase() 结果，非小写不入白名单。
+	assert.equal(resolveSupportedImageType(".PNG", PNG_1X1), null);
+});
+
+test("resolveSupportedImageType：嗅探失败 / 过短 / 非 Buffer → null（magic 仍必须成功）", () => {
+	assert.equal(resolveSupportedImageType(".png", Buffer.from("this is definitely not an image payload")), null);
+	assert.equal(resolveSupportedImageType(".png", Buffer.alloc(0)), null);
+	// 只够 PNG 签名（8 字节），不足嗅探器要求的 12 字节 → 判不出类型，必须拒绝。
+	assert.equal(resolveSupportedImageType(".png", PNG_1X1.subarray(0, 8)), null);
+	assert.equal(resolveSupportedImageType(".png", "not a buffer"), null);
 });
