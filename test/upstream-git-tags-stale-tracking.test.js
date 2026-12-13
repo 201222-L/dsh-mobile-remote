@@ -14,6 +14,46 @@ import { apply } from "../lib/index.js";
 import { createBundledGitReadProvider } from "../lib/git-read-bundled-provider.js";
 import { createGitReadService } from "../lib/git-read-service.js";
 
+/**
+ * Absolute Git executable resolved in the **parent** process, before any test
+ * clears PATH. The "empty PATH" case below deliberately injects this absolute
+ * path into a child whose PATH is empty, so the test stays about the injected
+ * seam instead of about "git happens to be on PATH".
+ *
+ * `/usr/bin/git` is a Linux assumption (Windows has no such path); use
+ * `which git` on POSIX and `where git` on Windows. Returns null when Git is
+ * unavailable, and the test is skipped with an explicit reason in that case.
+ */
+function resolveGitExecutable() {
+  const finder = process.platform === "win32" ? "where" : "which";
+  try {
+    const result = spawnSync(finder, ["git"], { encoding: "utf8" });
+    if (result.status !== 0) return null;
+    const first = String(result.stdout ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line !== "");
+    return first ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const GIT_EXECUTABLE = resolveGitExecutable();
+
+/**
+ * Env vars a child process needs to run an absolute Git with `PATH=""`.
+ * Windows needs `SystemRoot`/`USERPROFILE` while POSIX needs `HOME`; neither is
+ * required to be present, so only defined values are propagated.
+ */
+function gitChildEnv(extra = {}) {
+  const base = { PATH: "" };
+  for (const key of ["HOME", "USERPROFILE", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA"]) {
+    if (typeof process.env[key] === "string" && process.env[key] !== "") base[key] = process.env[key];
+  }
+  return { ...base, ...extra };
+}
+
 /** Build a read service over an already-constructed provider or a bare object. */
 function serviceFor(root, provider) {
   const ctx = {
@@ -825,7 +865,13 @@ test("branches(): a truly empty repository returns an empty list", async () => {
   }
 });
 
-test("branches(): listing uses ctx.subprocess even with an empty PATH", async () => {
+test("branches(): listing uses ctx.subprocess even with an empty PATH", {
+  // The absolute Git path must be resolvable on this platform (Windows has no
+  // /usr/bin/git); otherwise this case cannot run and says so explicitly.
+  skip: GIT_EXECUTABLE === null
+    ? "无法在本机解析 git 绝对路径（which/where git 失败）：空 PATH 用例需要它来注入子进程"
+    : false,
+}, async () => {
   // Run in a child process so the parent test runner's PATH stays untouched.
   // The child injects an absolute-Git subprocess while PATH=""; a production
   // path that used child_process.spawnSync("git") instead of the injected seam
@@ -833,12 +879,16 @@ test("branches(): listing uses ctx.subprocess even with an empty PATH", async ()
   const root = mkdtempSync(join(tmpdir(), "git-injected-path-"));
   try {
     fixture(root);
+    const childEnv = JSON.stringify(gitChildEnv());
+    const gitPath = JSON.stringify(GIT_EXECUTABLE);
     const script = `
       import { spawn } from "node:child_process";
       import { createBundledGitReadProvider } from ${JSON.stringify(new URL("../lib/git-read-bundled-provider.js", import.meta.url).href)};
       const root = process.argv[1];
+      const gitPath = ${gitPath};
+      const baseEnv = ${childEnv};
       const subprocess = { spawn({ argv, cwd, env: extra, signal }) {
-        const child = spawn("/usr/bin/git", argv.slice(1), { cwd, env: { PATH: "", HOME: process.env.HOME, ...extra } });
+        const child = spawn(gitPath, argv.slice(1), { cwd, env: { ...baseEnv, ...extra } });
         signal?.addEventListener("abort", () => child.kill("SIGTERM"), { once: true });
         let stdout = "", stderr = "";
         child.stdout.on("data", (c) => stdout += c);
@@ -866,23 +916,75 @@ test("branches(): listing uses ctx.subprocess even with an empty PATH", async ()
   }
 });
 
-test("branches(): Git-legal special short names do not fail the whole listing", async () => {
+test("branches(): Git-legal special short names do not fail the whole listing", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "git-legal-short-"));
   try {
     fixture(root);
     const head = git(root, "rev-parse", "HEAD");
     const names = ["-yes]ok", "yes]ok", "@", "a./b", "+plus", "功能", "x\u00A0y"];
+    const created = [];
+    const skipped = [];
     for (const [index, name] of names.entries()) {
-      git(root, "update-ref", `refs/heads/${name}`, head);
+      // 逐名尝试：只有**当前平台确实创建不出**该 ref 时才跳过并留理由。
+      // 已知 Windows 文件系统不允许 `a.` 这种以点结尾的目录（Git-legal ≠ Windows-legal），
+      // 其余名字在 Windows 上也能创建。
+      const update = spawnSync("git", ["-C", root, "update-ref", `refs/heads/${name}`, head], { encoding: "utf8" });
+      if (update.status !== 0) {
+        assert.ok(String(update.stderr ?? "").trim() !== "", `update-ref ${JSON.stringify(name)} 失败但没有诊断输出`);
+        skipped.push({ name, reason: String(update.stderr).trim().split(/\r?\n/)[0] });
+        continue;
+      }
+      created.push(name);
       const branch = `tracked_${index}`;
       git(root, "branch", branch);
       git(root, "config", `branch.${branch}.remote`, ".");
       git(root, "config", `branch.${branch}.merge`, `refs/heads/${name}`);
     }
-    const rows = await providerFor(root).branches(root);
-    for (let index = 0; index < names.length; index += 1) {
-      assert.ok(rows.some((row) => row.name === `refs/heads/tracked_${index}`), `${names[index]} must not fail the listing`);
+    // 跳过必须可见（TAP 诊断），且绝不允许静默减少覆盖。
+    for (const entry of skipped) t.diagnostic(`skip ref ${JSON.stringify(entry.name)}: ${entry.reason}`);
+    assert.ok(created.length > 0, "至少要有能创建的合法 ref 名来验证 listing");
+    if (process.platform !== "win32") {
+      // Linux/macOS 上 7 个名字一条都不能少（覆盖强度不得下降）。
+      assert.deepEqual(skipped, [], `POSIX 上不应跳过任何 Git-legal ref 名: ${JSON.stringify(skipped)}`);
+      assert.deepEqual(created, names);
     }
+    const rows = await providerFor(root).branches(root);
+    for (const name of created) {
+      const index = names.indexOf(name);
+      assert.ok(rows.some((row) => row.name === `refs/heads/tracked_${index}`), `${name} must not fail the listing`);
+    }
+    // 即使有名字被平台跳过，listing 也必须是完整结果（不因个别 ref 失败而整体报错）。
+    assert.ok(rows.length >= created.length, "listing must survive platform-skipped ref names");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("branches(): a locally-rejected ref name is skipped with a visible reason", async (t) => {
+  // 覆盖「平台/Git 创建不出该 ref」的跳过分支：`a..b` 在任何平台都非法，但用同样的
+  // 逐名尝试逻辑处理——跳过必须可见，且不能破坏整体 listing。Windows 上的 `a./b`
+  // 走的就是这条分支（文件系统层面无法创建）。
+  const root = mkdtempSync(join(tmpdir(), "git-illegal-ref-"));
+  try {
+    fixture(root);
+    const head = git(root, "rev-parse", "HEAD");
+    const skipped = [];
+    for (const [index, name] of ["ok-name", "a..b"].entries()) {
+      const update = spawnSync("git", ["-C", root, "update-ref", `refs/heads/${name}`, head], { encoding: "utf8" });
+      if (update.status !== 0) {
+        assert.ok(String(update.stderr ?? "").trim() !== "", "失败必须有诊断输出");
+        skipped.push({ name, reason: String(update.stderr).trim().split(/\r?\n/)[0] });
+        continue;
+      }
+      const branch = `tracked_skip_${index}`;
+      git(root, "branch", branch);
+      git(root, "config", `branch.${branch}.remote`, ".");
+      git(root, "config", `branch.${branch}.merge`, `refs/heads/${name}`);
+    }
+    assert.deepEqual(skipped.map((entry) => entry.name), ["a..b"], "非法 ref 名必须走跳过分支");
+    for (const entry of skipped) t.diagnostic(`skip ref ${JSON.stringify(entry.name)}: ${entry.reason}`);
+    const rows = await providerFor(root).branches(root);
+    assert.ok(rows.some((row) => row.name === "refs/heads/tracked_skip_0"), "合法 ref 仍必须出现在 listing 中");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
