@@ -23,7 +23,15 @@
 | 图标主题化与圆形图标 | **已知缺口**：`mipmap-anydpi-v26` 未提供 `<monochrome>` 层，Android 13 主题图标不生效；未声明 `android:roundIcon`，圆形图标机型退化为方形。计划在后续版本补齐，不影响功能 |
 | Flutter 构建环境 | Flutter 3.35+（Dart SDK ^3.13） |
 
-**声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <0.3.0`。宿主 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility()` 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 判定（**prerelease 参与比较**），因此该范围同时覆盖 `0.1.x`、`0.2.0-rc.*` 与 `0.2.x` 正式版，而 `0.3.0+` 会被判为不兼容。上界**只用于声明可安装边界**，功能路径仍按能力探测（ADR 0017），不按版本号做功能门禁。
+**声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <=0.3.0 || >=0.2.0-0 <0.2.0 || >=0.2.1-0 <0.2.1 || >=0.2.2-0 <0.2.2 || >=0.3.0-0 <0.3.0`。
+
+宿主 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility()` 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 判定（**prerelease 参与比较**；0.3.0-rc.1 的 `dsh-app-boot/lib/index.js:7987-7988` 实测）。因此表达式必须在**两种模式**下都给出同一组结论：
+
+- **默认（npm 安装期）模式**：`0.3.0` stable 由第一条分支 `<=0.3.0` 纳入；`0.3.0-0` / `0.3.0-alpha.1` / `0.3.0-rc.1` 由显式分支 `>=0.3.0-0 <0.3.0` 纳入——npm 默认语义不会用裸 stable 上界匹配预发布版本。
+- **`includePrerelease: true`（宿主判定）模式**：`<=0.3.0` 本身就会纳入 0.3.0 预发布；但上界**绝不能用 `<0.4.0`**——该模式下会放行 `0.4.0-rc.1` / `0.4.0-0`。当前表达式在两种模式下都接受 `0.3.0` 全系，并都拒绝 `0.3.1` / `0.3.1-rc.1` / `0.4.0` / `0.4.0-rc.1` / `0.4.0-0`。
+- `0.2.x` 行为不变：`0.2.4` stable 在旧 `<0.3.0` 上界下本就被接受；各 0.2.x 预发布仍由显式分支覆盖（`0.2.3-*` 预发布在 npm 默认语义下仍不匹配，宿主 includePrerelease 模式可接受——这是既有行为，本补丁不改）。
+
+上界**只用于声明可安装边界**，功能路径仍按能力探测（ADR 0017），不按版本号做功能门禁。
 
 **快速自检**：手机 App → 设置 → 环境诊断。`services` 一节列出每个内核服务是否存在；**v3.1.3+ 看 `checks.approvalMode`**（生效策略）与 **`checks.remoteEvents`**（`true` = `$events` 双端呈现通道就绪，`false` = both 降级 mobile 或配置即 mobile/desktop）；`notes` 说明当前审批策略实际语义与**任何非全绿的宿主能力**。
 
@@ -48,7 +56,7 @@
 | `sessions` | 会话列表/touch/创建/停止 | 硬依赖（内核核心） | 移动端会话功能不可用 |
 | `agents` | 会话创建、状态 | 硬依赖（内核核心） | 同上 |
 | `workspaceRegistry` | 工作区列表、会话归档（与 PC 端同一份状态） | 软依赖 | 归档/工作区筛选不可用；App 回退为 cwd 前缀分组（旧版兼容路径） |
-| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断 |
+| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`）与 `agentTeam`（团队开关） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断。形状探测：0.2.x 读公开的 `registrations.has(key)`；0.3.0 起该字段收成私有 `viewCells`（条目 `{def,cells,refs}`，只认 `Number.isSafeInteger(refs) && refs > 0`），两者都缺或读取抛错才判 false |
 | `agentTeams` + `agentTeam` 投影（0.2.1-rc.2+） | 智能体团队模式读写（PC 端模型菜单同款开关，v3.4） | 可选 | **服务或投影缺一即视为不支持**：`capabilities.teamMode.supported=false`、`config.teamMode=null`，App 隐藏开关；其余功能不受影响。子代理会话（`header.origin === "subagent"`）不下发，App 按 `origin` 二次校验；fork 是新的根，照常可切换 |
 | `messageFeedback` | 消息 👍/👎（与 PC 端同一份） | 软依赖 | 反馈菜单隐藏/报错 |
 | `approval` | 权限策略读取（`setPolicy` 仅当存在时调用） | 可选 | 跳过策略写入 |
