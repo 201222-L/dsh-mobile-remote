@@ -246,4 +246,4 @@ sequenceDiagram
 - 本地存储：连接配置（地址/口令）、UI 偏好（工具显示、主题、工作区选择）
 - 连接自愈（v2.4.1~v2.5.1）：bootstrap `server.urls` 收集全部地址（局域网 + 蒲公英/虚拟组网，排除 169.254/16 链路本地与 VMware 虚拟网卡）；SSE 心跳看门狗（45s 无心跳强制重建）+ 超时即轮换（黑洞地址约 10s 故障切换）；下拉刷新「探测 → 自愈 → 拉数据」；SSE 周期断连经实测系手机息屏 Doze（屏亮自动重连+唤醒重同步，非缺陷）
 - 通知：App 内通知中心实时角标（SSE 推送）；后台系统级提醒依赖 Phase 2 推送桥（App 不保活长连接）
-- 用量与额度：设置页进入时调用 `/m/api/account-usage`；服务端并发查询 DeepSeek、dsh-codex-connect 当前活动 Codex 账户、OpenCode Go，并只返回本轮成功来源。额度查询为只读投影，凭据停留在电脑端；App 端仅运行期缓存/复用初始快照，配额窗口不聚合。
+- 用量与额度：设置页进入时调用 `/m/api/account-usage`；服务端并发查询 DeepSeek、dsh-codex-connect Codex 账户（当前活动账户有额度，其余账号仅列出占位、不读取真实额度——该 Codex 子项待 dsh-codex-connect 提供只读枚举/按账号额度接口，尚未完成；宿主级代理配置错误保持来源级失败）、OpenCode Go（对齐 dsh-opencode-go 0.7.3 账号契约：多账号按设置顺序只读查看全部账号；停用账号 `disabled:true/available:false/active:false` 不查询、不占凭据与预算，全停用仍返回来源且无 active/顶层配额、不计 failedCount；活动账号镜像 previewRefOf（命中非首项/未命中回退首账号/命中停用回退首个启用/全停用无 active），不合成 legacy 账号；读取 profile 插件条目 id `opencode-go` 设置行，缺失时兼容回退 `llm-opencode-go`；账号显示名内完整邮箱脱敏后返回；单账号 15s、并发 ≤4、整体预算 60s，到预算按账号级 timeout 收口），并只返回本轮成功来源（账号级失败保留来源、不计来源级失败）。额度查询为只读投影，凭据停留在电脑端；App 端仅运行期缓存/复用初始快照与页面内账号查看选择（不持久化、不切换宿主活动账号），`accountUsage` 客户端默认超时 90s（大于服务端预算），配额窗口不聚合。

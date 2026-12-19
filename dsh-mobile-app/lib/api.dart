@@ -1561,7 +1561,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   /// [refresh] 为 true 时绕过电脑端 60 秒运行期缓存，用于详情页手动刷新。
   Future<UsageSnapshot> accountUsage({
     bool refresh = false,
-    Duration timeout = const Duration(seconds: 30),
+    // GitHub #113：服务端 OpenCode Go 多账号整体预算 60s；客户端 90s 避免先于服务端超时。
+    Duration timeout = const Duration(seconds: 90),
   }) async {
     final path = refresh
         ? '/api/account-usage?refresh=1'
