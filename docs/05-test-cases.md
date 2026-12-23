@@ -414,3 +414,12 @@
 - 修改 App 后：`flutter analyze` → `flutter test`（新增 `test/usage_model_test.dart`；另含 `test/api_logic_test.dart`：多地址合并/轮换、回环与链路本地排除，5 用例；`test/md_link_test.dart`：链接 scheme 白名单；外观相关 `test/skin_home_test.dart` / `test/skin_settings_test.dart`）→ `flutter build apk --release` → 覆盖安装。
 - 修改原生桌面宠物后：`cd dsh-mobile-app/android && ./gradlew :app:testDebugUnitTest --tests "com.dsh.remote.PetAnimationModelTest" --tests "com.dsh.remote.PetStateReducerTest" --tests "com.dsh.remote.UsagePanelModelTest"`（动画状态机 / SSE 状态收敛 / 面板模型）→ 真机冒烟（F-29~F-32 面板区块；F-36 动作、互动、贴边与大小；F-37~F-39 皮肤、图标与前台联动）。
 - 修改原生侧（Kotlin/manifest/资源）后至少跑一次 `./gradlew :app:compileDebugKotlin`，确认 alias/资源引用无编译期断裂（图标与前台联动改动即属此类）。
+
+### 多电脑切换及通知（#99、#96）
+
+1. 从旧版升级，确认原连接迁移为「默认电脑」，访问口令成功写入 Android Keystore 并回读后，旧明文才被删除。迁移失败时确认可以重试。
+2. 添加另一台电脑，修改备注与排序，重启后检查。重复扫码同一地址和挂载路径时分别验证更新与另存。连接失败仍应能使用原电脑。
+3. 两台电脑用相同会话 ID，往返切换。验证旧请求、审批与未读不会写入新电脑。逐个发送消息，确认只有当前电脑收到对应请求。删除非活动档案时检查另一台电脑的凭据与会话。
+4. 缓存中保留同一会话一条旧未读，后台再到一条。点击通知后应标记两条，期间切换电脑则丢弃旧响应。App 内提醒选「从不」时保留通知中心。
+
+自动化覆盖见 `computer_switch_loopback_test.dart`、`connection_profile_test.dart`、`issue205_mark_read_authoritative_test.dart` 和 `NativeConnectionTest.kt`。回环测试使用两台独立的本地 HTTP 服务和内存凭据，真机验收另计。

@@ -140,6 +140,37 @@ abstract interface class GitGraphAllApi {
   });
 }
 
+/// #152：token-bearing 请求禁止跨 origin 3xx（http.Client 默认会跟随并可能转发授权头）。
+class _NoRedirectClient extends http.BaseClient {
+  _NoRedirectClient(this._inner);
+  final http.Client _inner;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) {
+    request.followRedirects = false;
+    return _inner.send(request);
+  }
+
+  @override
+  void close() => _inner.close();
+}
+
+/// #152：候选轮换结果必须携带**提交后**的 epoch/identity，调用方不能拿旧值比较。
+class BaseRotationResult {
+  const BaseRotationResult({
+    required this.rotated,
+    required this.stale,
+    required this.epoch,
+    required this.identity,
+  });
+  final bool rotated;
+
+  /// await 期间连接代/profile 已变化：调用方绝不能调度/取消当前连接。
+  final bool stale;
+  final int epoch;
+  final String identity;
+}
+
 class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   bool releaseUpdatesSupported = false;
   int? pairedAppBuild;
@@ -162,13 +193,23 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     }
   }
 
-  /// Same authenticated host across address failover; credentials never enter the ledger.
-  String get notificationScope => sha256
-      .convert(utf8.encode('${token.isEmpty ? baseUrl : token}\u0000$path'))
-      .toString();
+  String profileId = '';
+  String hostIdentity = '';
+  int connectionGeneration = 0;
+  int _connectionEpoch = 0;
+  int get connectionEpoch => _connectionEpoch;
+  void invalidateConnection() => _connectionEpoch++;
+  String get connectionIdentity => sha256.convert(utf8.encode(
+    '$profileId\u0000$hostIdentity\u0000$baseUrl\u0000$path\u0000$token',
+  )).toString();
+  String get notificationScope => sha256.convert(utf8.encode(
+    profileId.isEmpty ? '${token.isEmpty ? baseUrl : token}\u0000$path'
+        : 'profile:$profileId\u0000$hostIdentity',
+  )).toString();
   final http.Client _client;
 
-  Api({http.Client? client}) : _client = client ?? http.Client();
+  Api({http.Client? client})
+    : _client = _NoRedirectClient(client ?? http.Client());
 
   String baseUrl = '';
   String token = '';
@@ -230,6 +271,19 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
+
+  /// #152：自动轮换/地址广告的端点信任钩子（ConnectionManager 安装）。
+  /// 返回 false 的候选不得进入 baseUrls 或承载 token。
+  bool Function(String candidate)? candidateAdmission;
+  Future<bool> Function(String candidate)? candidateVerifier;
+
+  /// #152 P2：已验证候选的档案/descriptor 原子提交；false 表示不采用。
+  Future<bool> Function(
+    String candidate,
+    String expectedProfileId,
+    String expectedHostId,
+    int expectedGeneration,
+  )? candidateCommitter;
   static const _kBase = 'dsh_mr_base';
   static const _kPath = 'dsh_mr_path';
   static const _kToken = 'dsh_mr_token';
@@ -271,7 +325,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     final prefs = await SharedPreferences.getInstance();
     baseUrl = _normBase(prefs.getString(_kBase) ?? '');
     path = prefs.getString(_kPath) ?? '/m';
-    token = prefs.getString(_kToken) ?? '';
+    // #152：token 只从 Android Keystore 经 ConnectionManager 注入，启动加载绝不读明文 prefs。
+    token = '';
     pluginVersion = prefs.getString(_kPluginVer) ?? ''; // 上次连接时记录，断线也可见
     final urls = prefs.getStringList(_kUrls) ?? [];
     if (urls.isNotEmpty) {
@@ -288,7 +343,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     path = _pathOf(base);
     await prefs.setString(_kBase, baseUrl);
     await prefs.setString(_kPath, path);
-    await prefs.setString(_kToken, token);
+    // #152：明文 token 不再落 prefs；由 ConnectionManager 写 Keystore。
+    await prefs.remove(_kToken);
     // 修复：旧版把候选地址表重置为单条。若新地址恰好不可达（如扫到蒲公英 IP
     // 而手机组网没开），连回退的机会都没有。现改为：新地址置首，保留旧候选作兜底。
     final merged = <String>[_normBase(base)];
@@ -303,6 +359,119 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     this.token = token;
   }
 
+  /// #152 staged switch 的原子内存提交：base/path/token/hostId/profileId 一次替换。
+  /// 调用方已完成探测/凭据激活；失败不得调用。
+  void applyConnection({
+    required String base,
+    required String connectionPath,
+    required String connectionToken,
+    required String profile,
+    required String hostIdentity,
+    List<String>? urls,
+    int? generation,
+  }) {
+    invalidateConnection();
+    baseUrl = _normBase(base);
+    path = connectionPath.isEmpty ? '/m' : connectionPath;
+    token = connectionToken;
+    profileId = profile;
+    this.hostIdentity = hostIdentity;
+    if (generation != null) connectionGeneration = generation;
+    final merged = <String>[_normBase(base)];
+    for (final value in urls ?? const <String>[]) {
+      final normalized = _normBase(value);
+      if (normalized.isNotEmpty &&
+          normalized != merged.first &&
+          !merged.contains(normalized) &&
+          merged.length < _maxUrls) {
+        merged.add(normalized);
+      }
+    }
+    baseUrls = merged;
+  }
+
+  /// #152：带 staged hostId 校验的候选轮换；未确认/身份不符的候选直接跳过。
+  Future<BaseRotationResult> rotateBaseUrlVerified() async {
+    final startEpoch = connectionEpoch;
+    final startIdentity = connectionIdentity;
+    BaseRotationResult noRotation({bool stale = false}) => BaseRotationResult(
+      rotated: false,
+      stale: stale,
+      epoch: startEpoch,
+      identity: startIdentity,
+    );
+    bool sameStart() =>
+        startEpoch == connectionEpoch && startIdentity == connectionIdentity;
+    if (baseUrls.length < 2) return noRotation();
+    final cur = _normBase(baseUrl);
+    final idx = baseUrls.indexOf(cur);
+    if (idx < 0) return noRotation();
+    for (var step = 1; step < baseUrls.length; step++) {
+      final next = baseUrls[(idx + step) % baseUrls.length];
+      if (next == cur) continue;
+      if (candidateAdmission?.call(next) == false) continue;
+      final verify = candidateVerifier;
+      if (verify != null) {
+        final epoch = connectionEpoch;
+        final identity = connectionIdentity;
+        final profile = profileId;
+        final host = hostIdentity;
+        final expectedGeneration = connectionGeneration;
+        bool same() =>
+            epoch == connectionEpoch &&
+            identity == connectionIdentity &&
+            profile == profileId &&
+            host == hostIdentity;
+        final verified = await verify(next);
+        // await 期间连接可能已切 B：旧 A 候选无论结果如何都不得改当前连接。
+        if (!same()) return noRotation(stale: true);
+        if (!verified) continue;
+        if (!same()) return noRotation(stale: true);
+        final commit = candidateCommitter;
+        if (commit != null) {
+          final committed = await commit(
+            next,
+            profile,
+            host,
+            expectedGeneration,
+          );
+          if (!same()) return noRotation(stale: true);
+          if (!committed) continue;
+        }
+      }
+      invalidateConnection();
+      baseUrl = next;
+      unawaited(() async {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.setString(_kBase, baseUrl);
+        } catch (_) {}
+      }());
+      return BaseRotationResult(
+        rotated: true,
+        stale: false,
+        epoch: connectionEpoch,
+        identity: connectionIdentity,
+      );
+    }
+    if (!sameStart()) return noRotation(stale: true);
+    return noRotation();
+  }
+
+  /// #152：切换宿主时清空宿主投影（目录/更新/发布/身份），由 ConnectionManager/Store 调用。
+  void resetHostProjection() {
+    pluginVersion = '';
+    timelineCapabilities = const TimelineCapabilities();
+    turnOutlineCapabilities = const TurnOutlineCapabilities();
+    toolCardsCapabilities = const ToolCardsCapabilities();
+    turnTailCapabilities = const TurnTailCapabilities();
+    holdCapabilities = null;
+    fileRangeSupported = false;
+    releaseUpdatesSupported = false;
+    pairedAppBuild = null;
+    pairedAppVersion = null;
+  }
+
   /// 合并新收集到的地址（去重、去回环置后、上限裁剪），当前可用地址保持第一位。
   void mergeUrls(List<String> urls) {
     final seen = <String>{};
@@ -315,6 +484,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
       final host = Uri.tryParse(n)?.host ?? '';
       if (host == '127.0.0.1' || host == 'localhost' || host == '::1') continue;
       if (host.startsWith('169.254.')) continue;
+      // #152：bootstrap 广告不等于信任；未通过档案端点策略不得并入候选。
+      if (candidateAdmission?.call(n) == false) continue;
       if (seen.add(n)) merged.add(n);
     }
     if (merged.length > _maxUrls) merged.removeRange(_maxUrls, merged.length);
@@ -340,7 +511,9 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
 
   /// v3.0.0：构造只读探测客户端——地址/路径规范化和 save() 同源逻辑，
   /// 避免"地址含 /m、路径默认 /m"拼接成 `/m/m/...` 而 404。
-  static Api forProbe(String base, String token) => Api()
+  static Api forProbe(String base, String token, {http.Client? client}) => Api(
+    client: client,
+  )
     ..baseUrl = _normBase(base)
     ..path = _pathOf(base)
     ..token = token;
@@ -475,10 +648,12 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     String path, {
     Duration timeout = const Duration(seconds: 15),
   }) async {
+    final epoch = connectionEpoch;
     try {
       final res = await _client
           .get(_uri(path), headers: _headers)
           .timeout(timeout);
+      if (epoch != connectionEpoch) throw ApiException('连接已切换', code: 'connection-changed');
       return _decode(res);
     } catch (e) {
       AppLog.instance.log('GET $path 失败: $e');
@@ -491,10 +666,12 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     Map<String, dynamic> body, {
     Duration timeout = const Duration(seconds: 20),
   }) async {
+    final epoch = connectionEpoch;
     try {
       final res = await _client
           .post(_uri(path), headers: _headers, body: jsonEncode(body))
           .timeout(timeout);
+      if (epoch != connectionEpoch) throw ApiException('连接已切换', code: 'connection-changed');
       return _decode(res);
     } catch (e) {
       AppLog.instance.log('POST $path 失败: $e');
@@ -602,7 +779,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
 
     try {
       if (cancel?.cancelled ?? false) throw const DownloadCancelled();
-      final req = http.Request('GET', uri);
+      final req = http.Request('GET', uri)..followRedirects = false;
       req.headers.addAll(_headers);
       req.headers.remove('content-type');
       req.headers['accept-encoding'] = 'identity';
@@ -716,7 +893,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     if (maxBytes <= 0) throw ArgumentError.value(maxBytes, 'maxBytes');
     final client = downloadClient ?? _client;
     try {
-      final req = http.Request('GET', uri);
+      final req = http.Request('GET', uri)..followRedirects = false;
       req.headers.addAll(_headers);
       req.headers.remove('content-type');
       if (fileRangeSupported) {
@@ -1956,7 +2133,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
         closeClient();
       },
     );
-    final req = http.Request('GET', _uri('/api/events'));
+    final req = http.Request('GET', _uri('/api/events'))
+      ..followRedirects = false;
     req.headers.addAll(_headers);
     // 连接超时：地址不可达但"黑洞"（不拒绝也不响应，如组网 IP 在手机端隧道关闭时）会让
     // send() 永久挂起，旧版因此卡死在 connecting 状态、看门狗与地址轮换全部失效。

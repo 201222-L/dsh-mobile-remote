@@ -2505,3 +2505,7 @@ retry-after: 5
 **旧宿主**：端点不存在时返回 `404 not-found`（旧插件不注册该路径；非 GET/HEAD 才是 `405`）。App 把 `404`/`405` 都映射为 `endpoint-missing`（「当前电脑端不支持只读设置查看」）并整页降级；端点存在但能力缺失时走上表的 `supported:false` + `reason`（同样整页降级，不伪造设置项、不补默认值）。
 
 > 验证：`test/host-settings.test.mjs`（白名单投影、三层脱敏、嵌套 secret、默认值旁路、凭据/路径/URL 负例、重复 ns 与重复 secret 冲突、异常 Proxy/accessor、稳定原因码、`writable:false`）、`dsh-mobile-app/test/issue106_host_settings_model_test.dart` 与 `issue106_host_settings_view_test.dart`（App 侧解析、降级文案与只读渲染）。
+
+### 连接档案与宿主标识（#99）
+
+`GET /m/api/bootstrap` 的 `plugin.hostId` 与 SSE `hello.hostId` 为同一 DSH 主目录的随机安装标识。只用于区分电脑和检测地址变化，不能替代口令或 TLS。主目录只读且没有可用标识时返回空串，兼容旧插件。手机以本地档案和宿主标识隔离状态，每次只激活一个连接。口令由 Android Keystore 保护，档案中只存连接地址、挂载路径、显示名称、备注和状态等非凭据信息。

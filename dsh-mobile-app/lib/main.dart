@@ -10,10 +10,13 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'l10n.dart';
+import 'toast.dart';
 import 'api.dart';
+import 'connection_manager.dart';
 import 'app_icon_switcher.dart';
 import 'store.dart';
 import 'attention.dart';
+import 'attention_write_queue.dart';
 import 'attention_storage.dart';
 import 'floating.dart';
 import 'keep_alive.dart';
@@ -21,8 +24,10 @@ import 'local_notifications.dart';
 import 'notify_diag.dart';
 import 'theme.dart';
 import 'logger.dart';
+import 'profile_namespace.dart';
 import 'scan_screen.dart';
 import 'screens/chat_screen.dart';
+import 'screens/connection_profiles_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/sessions_screen.dart';
 import 'screens/settings_screen.dart';
@@ -32,6 +37,7 @@ import 'screens/usage_screen.dart';
 import 'screens/update_screen.dart';
 
 final AppStore store = AppStore();
+final AppStore _defaultStore = store;
 
 /// 全局导航 key（悬浮球面板等跨页面入口用）。
 final rootNavigatorKey = GlobalKey<NavigatorState>();
@@ -73,6 +79,8 @@ void main() async {
     );
   };
   await api.load();
+  await appConnections.load();
+  store.attachConnections(appConnections);
   await store.loadPrefs();
   // 桌面图标：把上次选择同步给系统（原生侧已是目标 alias 时不会重复切换）
   unawaited(AppIconSwitcher.sync(store.appIcon));
@@ -124,13 +132,14 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
   final AttentionStorage _attentionStorage = AttentionStorage();
   late final Future<void> _attentionReady;
   Future<void> _attentionQueue = Future<void>.value();
+  final AttentionWriteQueue _attentionWrites = AttentionWriteQueue();
 
   Future<void> _initNotifications() async {
     await LocalNotifier.instance.init();
     if (LocalNotifier.instance.consumePendingUpdate()) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openUpdates());
     }
-    await _attentionStorage.restore(_ledger);
+    await _attentionStorage.restore(_ledger, scope: ProfileNamespace.scope);
     final saved = _ledger.toJson();
     final keys = saved.map((r) => r['key']).toSet();
     final active = await LocalNotifier.instance.activeLedgerRows();
@@ -140,17 +149,38 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
     ]);
   }
 
-  void _queueAttention(Future<void> Function() action) {
-    _attentionQueue = _attentionQueue
-        .then((_) async {
-          await _attentionReady;
-          if (!mounted) return;
-          await action();
-          await _attentionStorage.save(_ledger);
-        })
-        .catchError((Object error) {
-          AppLog.instance.log('通知：处理未完成，等待下一次宿主对账（${error.runtimeType}）');
-        });
+  Future<void> _reloadAttentionForProfile() async {
+    _bannerTimer?.cancel();
+    _bannerCount = null;
+    _bannerSessionId = null;
+    _bannerSessionTitle = null;
+    if (mounted) setState(() {});
+    final scope = ProfileNamespace.scope;
+    await _queueAttention(() async {
+      for (final id in _ledger.entries.map((e) => e.id).toList()) {
+        await LocalNotifier.instance.cancel(id);
+      }
+      _ledger.clear();
+      await _attentionStorage.restore(_ledger, scope: scope);
+    }, reload: true);
+  }
+
+  Future<void> _queueAttention(Future<void> Function() action, {bool reload = false}) {
+    final scope = ProfileNamespace.scope;
+    final epoch = api.connectionEpoch;
+    bool current() => mounted && scope == ProfileNamespace.scope && (reload || api.connectionEpoch == epoch);
+    _attentionQueue = _attentionWrites.enqueue(
+      scope: scope, currentScope: () => ProfileNamespace.scope,
+      isCurrent: current,
+      action: () async {
+        await _attentionReady;
+        if (current()) await action();
+      },
+      save: (saved) => _attentionStorage.save(_ledger, scope: saved),
+    ).catchError((Object error) {
+      AppLog.instance.log('通知处理未完成（${error.runtimeType}）');
+    });
+    return _attentionQueue;
   }
 
   /// 当前是否在前台（判据输入之一）。
@@ -166,6 +196,8 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
     // 只在 App 不在前台时真正弹出；点击通知走统一 openChat 入口。
     WidgetsBinding.instance.addObserver(this);
     _attentionReady = _initNotifications();
+    // #152：切换宿主后通知账本按新 (profileId,hostId) 命名空间重载。
+    store.onConnectionSwitched = _reloadAttentionForProfile;
     // M2：后台保活（默认关；开启后 onResume 会拉起前台服务）。
     unawaited(_initKeepAlive());
     LocalNotifier.instance.onOpenUpdates = _openUpdates;
@@ -180,8 +212,11 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
       });
     }
     // Single writer: restore -> event -> persist, including replay and resolution.
-    store.onAttentionEvent = (event) =>
-        _queueAttention(() => _handleAttention(event));
+    store.onAttentionEvent = (event) {
+      final scope = ProfileNamespace.scope;
+      final epoch = api.connectionEpoch;
+      _queueAttention(() => _handleAttention(event, scope, epoch));
+    };
     store.onAttentionResolved = (identity) {
       final source = api.notificationScope;
       _queueAttention(() async {
@@ -403,8 +438,10 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
   }
 
   /// M1a：一条审批/问询事件的完整处理链路（判据 → 去重 → 展示 → 回写 ledger）。
-  Future<void> _handleAttention(AttentionEvent event) async {
+  Future<void> _handleAttention(AttentionEvent event, String scope, int epoch) async {
+    if (ProfileNamespace.scope != scope || epoch != api.connectionEpoch) return;
     final available = await LocalNotifier.instance.availability();
+    if (ProfileNamespace.scope != scope || epoch != api.connectionEpoch) return;
     final snapshot = AttentionSnapshot(
       phase: _resumed ? AppPhase.foreground : AppPhase.background,
       permissionGranted: available.permission,
@@ -436,6 +473,7 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
       return;
     }
     if (!reserved && entry?.status != AttentionStatus.blocked) return;
+    if (ProfileNamespace.scope != scope || epoch != api.connectionEpoch) return;
     String? title;
     for (final s in store.sessions) {
       if (s.id == event.sessionId) {
@@ -458,6 +496,10 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
           : null,
       sessionTitle: title,
     );
+    if (ProfileNamespace.scope != scope || epoch != api.connectionEpoch) {
+      await LocalNotifier.instance.cancel(event.notificationId);
+      return;
+    }
     final status = switch (result) {
       AttentionShowResult.shown => AttentionStatus.active,
       AttentionShowResult.blocked => AttentionStatus.blocked,
@@ -661,13 +703,17 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
 }
 
 class RootScreen extends StatefulWidget {
-  const RootScreen({super.key});
+  const RootScreen({super.key, this.storeOverride, this.apiOverride});
+  final AppStore? storeOverride;
+  final Api? apiOverride;
 
   @override
   State<RootScreen> createState() => _RootScreenState();
 }
 
 class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
+  AppStore get store => widget.storeOverride ?? _defaultStore;
+  Api get api => widget.apiOverride ?? store.api;
   bool _configured = false;
   int _index = 0;
   bool _reconfiguring = false; // 重新配置进行中：显示连接页但保留旧配置，取消可回退
@@ -763,7 +809,7 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
     setState(() {
       _configured = api.baseUrl.isNotEmpty && api.token.isNotEmpty;
       _reconfiguring = false;
-      if (_configured) _boot();
+      // AppStore.connectManualProfile 已完成 dispose/清态/SSE 重连，不能再次 _boot。
     });
   }
 
@@ -771,7 +817,6 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
     // 修复：旧版在此立即清空已保存的连接信息，若用户未完成新配置就退出，
     // App 变成空配置永远连不上。现改为：进入连接页时保留旧配置，
     // 只有新配置保存成功才覆盖（连接页提供「返回」放弃操作）。
-    store.disposeBridge();
     setState(() => _reconfiguring = true);
   }
 
@@ -788,7 +833,9 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     if (!_configured || _reconfiguring) {
       return Scaffold(
+        key: const ValueKey('root-unconfigured'),
         body: ConnectionSheet(
+          store: store,
           onConnected: _recheck,
           // 重新配置时允许放弃：保留旧配置返回主界面
           onCancel: _reconfiguring
@@ -954,6 +1001,19 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
                   ),
                   const SizedBox(height: 8),
                 ],
+                if (store.connections != null)
+                  ListTile(
+                    key: const Key('drawer-computers'),
+                    dense: true,
+                    leading: const Icon(Icons.devices_outlined),
+                    title: Text(L10n.t('我的电脑', 'My computers')),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () async {
+                      _drawerKey.currentState?.closeDrawer();
+                      final changed = await showConnectionProfilesScreen(context, store);
+                      if (changed && mounted) setState(() => _index = 0);
+                    },
+                  ),
                 _drawerItem(Icons.home_outlined, L10n.t('首页', 'Home'), 0),
                 _drawerItem(Icons.history, L10n.t('会话', 'Sessions'), 1),
                 _drawerItem(
@@ -980,6 +1040,7 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
           ),
         ),
         body: IndexedStack(
+          key: ValueKey(ProfileNamespace.scope),
           index: _index,
           children: [
             // v3.1.6（issue #14）：IndexedStack 让三个页面同时活着，所以"本页是否可见"
@@ -1117,27 +1178,68 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
 
 /// 连接设置（首次进入/重新配置时显示）
 class ConnectionSheet extends StatefulWidget {
+  final AppStore store;
   final VoidCallback onConnected;
 
   /// 非空时显示「返回」按钮：放弃重新配置、保留旧配置返回主界面。
   final VoidCallback? onCancel;
-  const ConnectionSheet({super.key, required this.onConnected, this.onCancel});
+  const ConnectionSheet({
+    super.key,
+    required this.store,
+    required this.onConnected,
+    this.onCancel,
+  });
 
   @override
   State<ConnectionSheet> createState() => _ConnectionSheetState();
 }
 
 class _ConnectionSheetState extends State<ConnectionSheet> {
+  Api get api => widget.store.api;
   final _baseCtrl = TextEditingController();
   final _tokenCtrl = TextEditingController();
   String _status = '';
   bool _busy = false;
+  bool _allowInsecure = false;
 
   @override
   void initState() {
     super.initState();
     if (api.baseUrl.isNotEmpty) _baseCtrl.text = api.baseUrl;
     if (api.token.isNotEmpty) _tokenCtrl.text = api.token;
+    _baseCtrl.addListener(_onEndpointChanged);
+    final securityError = widget.store.connections?.connectionStateError ?? '';
+    if (securityError.isNotEmpty) {
+      _status = L10n.t('安全凭据不可用：$securityError', 'Secure credential unavailable: $securityError');
+    }
+  }
+
+  void _onEndpointChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _baseCtrl.removeListener(_onEndpointChanged);
+    _baseCtrl.dispose();
+    _tokenCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _retrySecurity() async {
+    setState(() {
+      _busy = true;
+      _status = L10n.t('正在重试安全凭据…', 'Retrying secure credential…');
+    });
+    final error = await widget.store.retryConnectionLoad();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _status = error == null
+          ? L10n.t('✅ 已恢复', '✅ Recovered')
+          : '${L10n.t('恢复失败：', 'Recovery failed:')}$error';
+    });
+    if (error == null) widget.onConnected();
   }
 
   Future<void> _connect() async {
@@ -1149,12 +1251,36 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
       _busy = true;
       _status = L10n.t('连接中…', 'Connecting…');
     });
+    if (base.startsWith('http://') && !_allowInsecure) {
+      setState(() {
+        _busy = false;
+        _status = L10n.t(
+          'HTTP 地址需要勾选“允许未加密连接”',
+          'HTTP requires allowing an unencrypted connection',
+        );
+      });
+      return;
+    }
     try {
-      // v3.0.0：探测客户端与 save() 同源的地址/路径规范化（防 /m 重复拼接 404）
-      final probe = Api.forProbe(base, _tokenCtrl.text.trim());
-      await probe.getJson('/api/bootstrap');
-      await api.save(base: base, token: _tokenCtrl.text.trim());
+      // #152：先做**不带 token、不发请求**的 URL/传输策略校验；真正的 token probe
+      // 统一在 ConnectionManager.stageSwitch 的 _checkTransport 之后。
+      ConnectionManager.validateEndpoint(
+        base,
+        insecureConfirmed: _allowInsecure,
+        allowInsecure: _allowInsecure,
+      );
+      // #152：所有激活动作统一经 AppStore 的 staged commit + 清态/ledger/重连；
+      // manager 只做底层事务，UI 不直接改 Api/Keystore 后返回。
+      final error = await widget.store.connectManualProfile(
+        baseUrl: base,
+        token: _tokenCtrl.text.trim(),
+        allowInsecure: _allowInsecure,
+      );
       if (!mounted) return;
+      if (error != null) {
+        setState(() => _status = '${L10n.t('连接失败：', 'Connection failed:')}$error');
+        return;
+      }
       setState(() => _status = L10n.t('✅ 已连接', '✅ Connected'));
       widget.onConnected();
     } catch (e) {
@@ -1188,7 +1314,14 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    return SafeArea(
+    return PopScope(
+      canPop: !_busy,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _busy && mounted) {
+          showToast(context, L10n.t('正在连接，请等待完成', 'Connecting; please wait'));
+        }
+      },
+      child: SafeArea(
       child: Column(
         children: [
           // 返回按钮固定在左上角（重新配置时可见，放弃保留原配置）
@@ -1279,6 +1412,17 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                         border: const OutlineInputBorder(),
                       ),
                     ),
+                    if (_baseCtrl.text.trim().isNotEmpty && !_baseCtrl.text.trim().startsWith('https://'))
+                      CheckboxListTile(
+                        key: const ValueKey('connection-sheet-allow-insecure'),
+                        value: _allowInsecure,
+                        onChanged: _busy ? null : (value) => setState(() => _allowInsecure = value == true),
+                        title: Text(L10n.t('允许在受信网络使用 HTTP', 'Allow HTTP on a trusted network')),
+                      ),
+                    if ((widget.store.connections?.connectionStateError ?? '').isNotEmpty)
+                      TextButton(key: const ValueKey('root-retry-credentials'),
+                        onPressed: _busy ? null : _retrySecurity,
+                        child: Text(L10n.t('重试恢复安全凭据', 'Retry credential recovery'))),
                     const SizedBox(height: 20),
                     FilledButton(
                       onPressed: _busy ? null : _connect,
@@ -1291,6 +1435,9 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
                     const SizedBox(height: 12),
                     Text(
                       _status,
+                      key: _status.startsWith(L10n.t('恢复失败', 'Recovery failed'))
+                        ? const ValueKey('root-credential-retry-error')
+                        : const ValueKey('root-credential-error'),
                       textAlign: TextAlign.center,
                       style: const TextStyle(fontSize: 12),
                     ),
@@ -1300,6 +1447,7 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
