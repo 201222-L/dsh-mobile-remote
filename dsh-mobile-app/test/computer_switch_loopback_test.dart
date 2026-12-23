@@ -40,7 +40,7 @@ void main() {
     final home = await start('home', '/m');
     final office = await start('office', '/office');
     SharedPreferences.setMockInitialValues({
-      'dsh_mr_base': home,
+      'dsh_mr_base': '$home/m/',
       'dsh_mr_token': 'test-home',
     });
     final api = Api();
@@ -49,6 +49,8 @@ void main() {
     await manager.load();
     final a = manager.active!;
     expect(a.displayName, '默认电脑');
+    expect(a.primaryBase, home);
+    expect(a.path, '/m');
     final b = await manager.addProfile(
       displayName: '公司',
       baseUrl: office,

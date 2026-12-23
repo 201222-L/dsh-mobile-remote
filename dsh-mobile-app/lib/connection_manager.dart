@@ -272,7 +272,8 @@ class ConnectionManager {
 
   /// 首次升级迁移：base/urls 元数据 + Keystore token + 原生描述符全部成功后才删旧 token。
   Future<void> _migrateLegacy(SharedPreferences prefs) async {
-    final base = (prefs.getString(_kLegacyBase) ?? '').trim();
+    final legacy = Api.forProbe((prefs.getString(_kLegacyBase) ?? '').trim(), '');
+    final base = legacy.baseUrl;
     final legacyToken = prefs.getString(_kLegacyToken) ?? '';
     if (base.isEmpty && legacyToken.isEmpty) {
       migrationState = 'empty';
@@ -286,7 +287,8 @@ class ConnectionManager {
     final id = ConnectionProfile.newId();
     final urls = prefs.getStringList(_kLegacyUrls) ?? const [];
     final normalized = <String>[base];
-    for (final value in urls) {
+    for (final url in urls) {
+      final value = Api.forProbe(url, '').baseUrl;
       if (value.isNotEmpty &&
           value != base &&
           normalized.length < 8 &&
@@ -298,7 +300,8 @@ class ConnectionManager {
       id: id,
       displayName: '默认电脑',
       baseUrls: normalized,
-      path: prefs.getString(_kLegacyPath) ?? '/m',
+      // Earlier installations may still include the mount in the base URL.
+      path: prefs.getString(_kLegacyPath) ?? legacy.path,
       tlsPolicy: base.startsWith('https://')
           ? ProfileTlsPolicy.https
           : ProfileTlsPolicy.httpPrivate,
