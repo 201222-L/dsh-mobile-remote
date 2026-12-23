@@ -1,5 +1,6 @@
 import { readFile, writeFile, mkdir, cp, copyFile } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
+import { pairedOptionalDependencies } from '../lib/official-npm.js';
 import { verifyManifest } from '../lib/release-manifest.js';
 import { verifyArtifact } from '../lib/release-updater.js';
 
@@ -26,7 +27,7 @@ for (const name of ['lib', 'docs', 'README.md', 'FAQ.md', 'CHANGELOG.md', 'CONTR
 }
 delete pkg.devDependencies; delete pkg.scripts;
 Object.assign(pkg, { name: manifest.npm.plugin, version: manifest.version,
-  optionalDependencies: { [manifest.npm.carrier]: manifest.version },
+  optionalDependencies: pairedOptionalDependencies(pkg, manifest),
   dshRelease: manifest, publishConfig: { access: 'public' },
   repository: `https://github.com/${manifest.repository}`,
 });

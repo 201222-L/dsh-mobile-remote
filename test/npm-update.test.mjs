@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { c as tar } from 'tar';
-import { officialNpm, npmReleasePackages, installedPluginDependency, verifyInstalledPluginIdentity } from '../lib/official-npm.js';
+import { pairedOptionalDependencies, officialNpm, npmReleasePackages, installedPluginDependency, verifyInstalledPluginIdentity } from '../lib/official-npm.js';
 import { ReleaseUpdater } from '../lib/release-updater.js';
 import { applyPreparedUpdate, preparePluginInstall } from '../lib/update-helper.js';
 import { runNpm, npmFailure } from '../lib/package-command.js';
@@ -176,4 +176,14 @@ test('real npm updates scoped and legacy profiles using the unscoped signed rele
   await t.test('legacy profile keeps its unscoped dependency key', async t => {
     await realNpmInstallCase(t, { kind: 'legacy', dependencyKey: 'dsh-mobile-remote' });
   });
+});
+
+test('npm 配对载体必须锁定签名清单版本并保留原生图片依赖', async () => {
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const manifest = { version: pkg.version, npm: npmReleasePackages(officialNpm.scope) };
+  const deps = pairedOptionalDependencies(pkg, manifest);
+  assert.ok(deps.koffi);
+  assert.equal(deps.koffi, pkg.optionalDependencies.koffi);
+  assert.equal(deps[officialNpm.carrier], pkg.version);
+  assert.equal(pkg.optionalDependencies[officialNpm.carrier], undefined);
 });
