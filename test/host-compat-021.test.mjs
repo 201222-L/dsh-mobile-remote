@@ -565,3 +565,18 @@ test("R16：$events 同一 eventId 重放 → 只建一个待办（保留 replay
 	} finally { h.clean(); }
 });
 });
+
+test("启动期间 connection 晚于 Web 路由就绪，只在 Peer 可用后提交一次写请求", async () => {
+	const h = createHarness({ generation: "0.2.1", withConnection: false });
+	try {
+		const write = call(h.route, {
+			url: "/m/api/defaults", method: "POST", body: { permissionPreset: "workspace-write" },
+		});
+		await h.wait(30);
+		h.provided.set("connection", { createPeer: makePeer });
+		const result = await write;
+		assert.equal(result.status, 200);
+		assert.equal(h.seen.invokeCalls.length, 1);
+		assert.ok(h.seen.invokePeer?.signal);
+	} finally { h.clean(); }
+});

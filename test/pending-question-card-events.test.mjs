@@ -784,3 +784,26 @@ test("反向去重（审批）：瀑布路径重复进入同一次审批 → 不
 		harness.clean();
 	}
 });
+
+test("同内容不同 eventId 分别保留，原事件重放只计一次", async () => {
+	const harness = createHarness({ eventsMode: "ready" });
+	try {
+		await waitForEventsReady(harness);
+		for (const eventId of ["1", "2", "2"]) {
+			harness.pushFrame({
+				type: "waterfall", event: "approval/request", eventId: "a" + eventId,
+				agentId: "session-A", request: { toolName: "write", callId: "c1", reason: "approve" },
+			});
+			harness.pushFrame({
+				type: "waterfall", event: "user-questions/request", eventId: "q" + eventId,
+				agentId: "session-A", request: { questions: [{ id: "q", question: "继续？" }] },
+			});
+		}
+		await sleep(40);
+		const { checks } = await diagnostics(harness);
+		assert.equal(checks.pendingApprovals, 2);
+		assert.equal(checks.pendingQuestions, 2);
+	} finally {
+		harness.clean();
+	}
+});

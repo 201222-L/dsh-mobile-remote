@@ -13,7 +13,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakeGateway } from "./lib/fake-gateway.mjs";
@@ -115,9 +115,10 @@ const modelsDir = (overrides = {}) => ({ ...catalogValue, ...overrides });
  * 假宿主：只装模型目录/建会话/诊断路径需要的服务。
  * `endpoints` 交给白名单假网关——未声明的端点一律 `gateway/invocation-unavailable`。
  */
-function harness({ endpoints = {}, withAgent = true } = {}) {
+function harness({ endpoints = {}, withAgent = true, installAnchor } = {}) {
 	const routes = [];
 	const provided = new Map();
+	if (installAnchor) provided.set("profileContext", { installAnchor });
 	const warnings = [];
 	const { gateway, calls, countOf, endpointsCalled } = createFakeGateway({ endpoints });
 	const agent = {
@@ -372,4 +373,16 @@ test("fresh host：没有 agent 也能探测到 models/catalog（诊断不再依
 	} finally {
 		h.dispose?.();
 	}
+});
+
+test("诊断只报告宿主安装清单版本，不从插件依赖猜测版本", async () => {
+	const installAnchor = join(testHome, "package.json");
+	const h = harness({ installAnchor });
+	try {
+		assert.equal((await h.diagnostics()).body.runtime.dshVersion, "");
+		await writeFile(installAnchor, JSON.stringify({ version: "0.3.0-rc.4" }));
+		assert.equal((await h.diagnostics()).body.runtime.dshVersion, "0.3.0-rc.4");
+		await writeFile(installAnchor, JSON.stringify({ version: "/private/path" }));
+		assert.equal((await h.diagnostics()).body.runtime.dshVersion, "");
+	} finally { h.dispose?.(); }
 });

@@ -352,6 +352,10 @@ String buildDiagnosticsText(Map<String, dynamic>? d) {
   final buf = StringBuffer();
   final runtime = d['runtime'] as Map<String, dynamic>? ?? {};
   final formText = diagnosticFormText(runtime['form']);
+  final version = runtime['dshVersion'];
+  if (version is String && version.isNotEmpty) {
+    buf.writeln("${L10n.t('DSH 内核', 'DSH runtime')} $version");
+  }
   buf.writeln(
     '${L10n.t('运行形态: ', 'Mode: ')}$formText${runtime['authEnabled'] == true ? L10n.t(' · 口令已启用', ' · auth on') : L10n.t(' · 口令未启用', ' · auth off')}',
   );
