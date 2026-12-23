@@ -475,7 +475,7 @@ void main() {
     expect(find.text('Selected 0 / limit Unlimited'), findsOneWidget);
     expect(api.graphCalls, callsBefore, reason: '0 选择不应发起 graph 请求');
   });
-  testWidgets('旧宿主：已持久化 10 档打开即 clamp 回 5 并说明；快捷 sheet 禁用 10/不限', (tester) async {
+  testWidgets('旧宿主：已持久化 10 档只运行时 clamp 回 5，不写回全局偏好；快捷 sheet 禁用 10/不限', (tester) async {
     final api = _FakeGitApi(
       capsOverride: const GitReadCapabilities(available: true),
     );
@@ -486,11 +486,12 @@ void main() {
     );
     addTearDown(mounted.controller.dispose);
     expect(mounted.controller.branchLimit, GitGraphBranchLimit.five);
-    expect(mounted.store.gitGraphBranchLimit, GitGraphBranchLimit.five);
+    // 旧宿主只做运行时降级，用户的全局偏好保持 10。
+    expect(mounted.store.gitGraphBranchLimit, GitGraphBranchLimit.ten);
     expect(
       find.textContaining('Desktop version too old'),
       findsOneWidget,
-      reason: '一次性说明电脑端版本过低',
+      reason: '一次性说明电脑端版本过低（暂按 5 显示）',
     );
 
     // 5 档触顶 → 快捷 sheet；旧宿主 10/不限不可点。

@@ -1088,28 +1088,33 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
     }
   }
 
-  /// task-28：旧宿主（无 graphTips/POST）打开面板时把已持久化的 10/不限回退 5，
-  /// 一次性 toast 并写回偏好（之后不再反复提示）。
+  /// task-28：旧宿主（无 graphTips/POST）打开面板时**只在运行时**降级为 5。
+  ///
+  /// 绝不把全局偏好写回 5——否则用户在新宿主上的「不限」档会在连一次旧宿主后
+  /// 被永久改写，切回新宿主也无法恢复全部分支图。偏好保持原值，下次在新宿主
+  /// 打开分支图时仍按偏好决定档位/all 模式。
   void _maybeHandleLegacyLimit() {
     if (_legacyLimitNoticeDone || !mounted) return;
     final caps = widget.controller.state.capabilities;
     if (caps == null || caps.supportsGraphPost) return;
     _legacyLimitNoticeDone = true;
     final store = widget.store;
-    final needsPersist =
-        store != null && store.gitGraphBranchLimit != GitGraphBranchLimit.five;
-    if (needsPersist) {
-      unawaited(store.setGitGraphBranchLimit(GitGraphBranchLimit.five));
-    }
+    final preferred =
+        store?.gitGraphBranchLimit ?? widget.controller.branchLimit;
     if (widget.controller.branchLimit != GitGraphBranchLimit.five) {
       widget.controller.setBranchLimit(GitGraphBranchLimit.five);
     }
-    if (!needsPersist) return;
+    if (preferred == GitGraphBranchLimit.five) return;
     _toast(
-      L10n.t(
-        '电脑端版本过低：分支图上限已回退为 5',
-        'Desktop version too old: branch graph limit reverted to 5',
-      ),
+      preferred.isUnlimited
+          ? L10n.t(
+              '该电脑端不支持全部分支图，暂按最多 5 个勾选分支显示',
+              'This desktop does not support all-branch graphs; showing up to 5 selected branches for now',
+            )
+          : L10n.t(
+              '电脑端版本过低：分支图上限暂按 5 显示',
+              'Desktop version too old: graph limit temporarily capped at 5',
+            ),
     );
   }
 
