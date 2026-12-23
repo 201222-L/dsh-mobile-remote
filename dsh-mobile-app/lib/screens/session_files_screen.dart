@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../git_browser_controller.dart';
 import '../l10n.dart';
+import '../media_preview.dart';
 import '../session_files_controller.dart';
 import '../session_files_logic.dart';
 import '../store.dart';
@@ -437,14 +438,52 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       // 「格式不支持预览」。返回与提交历史入口保持不变。
       final info = _c.previewInfo;
       if (info != null) {
-        return FileInfoCard(
+        final fallback = FileInfoCard(
           key: const Key('sf-preview'),
           info: info,
           onDownload: _downloadPreview,
           downloading: _downloading,
-          leading: _previewBackButton(),
-          topActions: _historyActions(),
+          leading: _c.previewMedia == null ? _previewBackButton() : null,
+          topActions: _c.previewMedia == null ? _historyActions() : const [],
           keys: const FileInfoKeys(prefix: 'sf-preview'),
+        );
+        final data = _c.previewMedia;
+        if (data == null) return fallback;
+        final content = isPdf(_c.previewName)
+            ? PdfPreview(key: ObjectKey(data), bytes: data, fallback: fallback)
+            : InteractiveViewer(
+                key: const Key('sf-preview-image'),
+                maxScale: 8,
+                child: Center(
+                  child: Image(
+                    image: ResizeImage(
+                      MemoryImage(data),
+                      width: 2048,
+                      height: 2048,
+                      policy: ResizeImagePolicy.fit,
+                    ),
+                    fit: BoxFit.contain,
+                    errorBuilder: (_, _, _) => fallback,
+                  ),
+                ),
+              );
+        return Column(
+          children: [
+            Row(
+              children: [
+                _previewBackButton(),
+                Expanded(
+                  child: Text(
+                    _c.previewName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                ..._historyActions(),
+              ],
+            ),
+            Expanded(child: content),
+          ],
         );
       }
       return GitFileViewer(
@@ -465,6 +504,11 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       mode: GitFileViewerMode.content,
       path: _c.previewPath,
       content: v.text,
+      imageLoader: documentImages(
+        _c.apiClient,
+        widget.sessionId,
+        _c.previewPath,
+      ),
       encodingLabel: v.encodingLabel,
       truncated: v.truncated,
       truncatedMessage: L10n.t(

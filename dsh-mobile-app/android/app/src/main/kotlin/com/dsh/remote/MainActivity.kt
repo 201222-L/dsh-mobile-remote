@@ -110,6 +110,8 @@ class MainActivity : FlutterActivity() {
                     shareFile(uri, mime, result)
                 }
                 // v3.2.3：GB18030 等非 UTF-8 文本交给系统解码（预览用）
+                "pdfPage" -> PdfPageRequest(applicationContext, fileIoExecutor, result)
+                    .start(call.argument<ByteArray>("bytes"), call.argument<Int>("page"))
                 "decodeText" -> {
                     val bytes = call.argument<ByteArray>("bytes")
                     val charset = call.argument<String>("charset") ?: "GB18030"

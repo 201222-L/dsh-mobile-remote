@@ -14,6 +14,8 @@ import 'package:flutter/foundation.dart';
 
 import 'api.dart';
 import 'file_info.dart';
+import 'media_preview.dart';
+import 'turn_tail.dart' show isPreviewableImageName;
 import 'file_preview.dart';
 import 'models.dart';
 import 'session_files_logic.dart';
@@ -91,6 +93,7 @@ class SessionFilesController extends ChangeNotifier {
   /// 预览中的文件。
   String previewPath = '';
   PreviewVerdict? preview;
+  Uint8List? previewMedia;
 
   /// issue #97：不可预览时的文件信息（类型/大小/mtime/前 64 字节），供文件信息卡
   /// 展示；可预览（文本）时为 null。
@@ -257,6 +260,7 @@ class SessionFilesController extends ChangeNotifier {
       preview = null;
       previewPath = '';
       previewInfo = null;
+      previewMedia = null;
       lastLoadedAt = DateTime.now();
       stage = BrowseStage.listing;
     } catch (e) {
@@ -291,26 +295,43 @@ class SessionFilesController extends ChangeNotifier {
     // 先发布 previewPath：加载态也要能显示 in-content 返回按钮与历史入口。
     previewPath = path;
     previewInfo = null;
+    previewMedia = null;
     notifyListeners();
     try {
-      final prefix = await _api.downloadFilePrefix(path, kPreviewByteLimit);
-      final verdict = await resolvePreviewVerdict(
-        prefix.bytes,
-        truncated: prefix.truncated,
+      final media = isPreviewableImageName(name) || isPdf(name);
+      final prefix = await _api.downloadFilePrefix(
+        path,
+        media ? previewMediaLimit + 1 : kPreviewByteLimit,
       );
+      if (previewPath != path) return;
+      final oversized =
+          prefix.truncated || prefix.bytes.length > previewMediaLimit;
+      if (media && !oversized && prefix.bytes.length >= 12) {
+        previewMedia = prefix.bytes;
+      }
+      final verdict = media
+          ? PreviewUnavailable(oversized ? '文件超过 8 MiB，下载后查看' : '无法解码文件，可下载后查看')
+          : await resolvePreviewVerdict(
+              prefix.bytes,
+              truncated: prefix.truncated,
+            );
+      if (previewPath != path) return;
       preview = verdict;
       previewInfo = verdict is PreviewUnavailable
           ? FileInfoData.fromPrefix(
               name: _basename(path),
               displayPath: path,
               prefix: prefix,
-              notice: previewUnavailableReason(verdict),
+              notice: media
+                  ? verdict.reason
+                  : previewUnavailableReason(verdict),
             )
           : null;
       previewPath = path;
       lastLoadedAt = DateTime.now();
       stage = BrowseStage.preview;
     } catch (e) {
+      if (previewPath != path) return;
       stage = BrowseStage.error;
       errorReason = '无法读取文件：${_short(e)}';
     }
@@ -322,6 +343,7 @@ class SessionFilesController extends ChangeNotifier {
     preview = null;
     previewPath = '';
     previewInfo = null;
+    previewMedia = null;
     await loadDir(currentPath);
   }
 

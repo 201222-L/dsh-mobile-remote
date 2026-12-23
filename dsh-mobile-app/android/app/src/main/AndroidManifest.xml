@@ -18,6 +18,8 @@
         android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="true"
         android:allowBackup="false">
+        <service android:name=".PdfPageService" android:exported="false"
+            android:isolatedProcess="true" android:process=":pdf" />
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.updates"
