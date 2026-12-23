@@ -1,6 +1,6 @@
 # 09 兼容性说明（Compatibility）
 
-> 版本：v3.2.0（用量与额度；机制基线 0.1.2-rc.1） · 面向：开源使用者 / 二次开发 / 多设备部署
+> v3.6.0 兼容性记录（2026-12-23） · 面向：开源使用者 / 二次开发 / 多设备部署
 
 本文回答两个问题：**App 在哪些手机上能跑**，以及**插件在什么样的 Harness 上能跑**。
 
@@ -10,7 +10,7 @@
 
 | 组件 | 要求 |
 |---|---|
-| 桌面端 DSH（Harness） | **v3.1.6 起同时适配两代宿主 API：`0.1.x` 与 `0.2.x`**（见 §2.5）；**`0.2.1` 起进程内网关调用强制 Peer，由 §2.6 适配（issue #34）**；**`0.2.2-rc.2` 起 `AgentRegistry` 移除 `roots()`，由 §2.7 适配（issue #100/#112）**。当前实测基线：**`0.2.2-rc.5`**（= npm `latest`，2026-11-30 复核：`services` 11/11 在、`hostCapabilities` 8/8 `ok`、`/catalog` 200）；机制基线：`0.1.2-rc.1` 服务包 = DSH Desktop v2.0.5（approval/request 瀑布 answerer + `$events` 远程事件双端审批 + RPC 网关，见 §2）；更早的 `0.1.1-rc.2` 基线 = v2.0.2 起适配。**不按宿主版本号硬拦截**，按能力探测适配（ADR 0017） |
+| 桌面端 DSH（Harness） | **v3.1.6 起同时适配两代宿主 API：`0.1.x` 与 `0.2.x`**（见 §2.5）；**`0.2.1` 起进程内网关调用强制 Peer，由 §2.6 适配（issue #34）**；**`0.2.2-rc.2` 起 `AgentRegistry` 移除 `roots()`，由 §2.7 适配（issue #100/#112）**。历史实测基线：**`0.2.2-rc.5`**（2026-11-30 复核：`services` 11/11 在、`hostCapabilities` 8/8 `ok`、`/catalog` 200）；机制基线：`0.1.2-rc.1` 服务包 = DSH Desktop v2.0.5（approval/request 瀑布 answerer + `$events` 远程事件双端审批 + RPC 网关，见 §2）；更早的 `0.1.1-rc.2` 基线 = v2.0.2 起适配。**不按宿主版本号硬拦截**，按能力探测适配（ADR 0017） |
 | dsh-mobile-remote 插件 | **v3.0.0 基线；v3.2.0+ 才提供用量与额度**；`/m/api/diagnostics` 可自检 |
 | 手机 App（Android） | v3.0.0 基线（用量与额度需 v3.2.0+；与插件同版本 = 完美配对）；不同版本可用但"谁旧谁吃亏"，详见 README「版本与兼容」；Android 7.0+、64 位机型 |
 | 字段级兼容（v3.1.0 候选） | `reasoning`/`title` 为纯增量字段：新插件+旧 App 无影响（忽略新字段）；新 App+旧插件自动回退（不渲染折叠块 / 桌面宠物标题兜底短码）——任意组合均可使用 |
@@ -22,15 +22,38 @@
 | 桌面宠物前台联动（build 27） | `MainActivity.onStart/onStop` → 服务根视图 `GONE`：App 在前台时收起宠物与状态气泡/迷你面板；`设置 → 桌面宠物 → App 在前台时收起` 可关。旧系统不涉及（仅原生层行为） |
 | 图标主题化与圆形图标 | **已知缺口**：`mipmap-anydpi-v26` 未提供 `<monochrome>` 层，Android 13 主题图标不生效；未声明 `android:roundIcon`，圆形图标机型退化为方形。计划在后续版本补齐，不影响功能 |
 | Flutter 构建环境 | Flutter 3.35+（Dart SDK ^3.13） |
+| **DSH 0.2.3-alpha.4 端点迁移** | 上游把 `session/modelCatalog` 改名为 `models/catalog`（`0.2.3-alpha.4` 起旧名被删）。插件按 **ADR 0017** 以「候选序列 + 探测回退」适配：`session.models` 依次尝试 `session/modelCatalog`（旧名优先）与 `models/catalog`，**只有** `gateway/invocation-unavailable` 才换下一个候选，进程内只缓存正解。模型目录迁移涉及的三版端点表为`0.2.2-rc.5`（158 条，旧名）、`0.2.3-alpha.3`（167 条，旧名）、`0.2.3-alpha.4`（168 条，新名），夹具 `test/fixtures/host-endpoints.json` 与 `test/host-compat-023-*` 在 `node --test` 里钉住「每代宿主每个候选序列至少有一个端点存在」。离线契约覆盖，真宿主端到端未在本仓库 CI 覆盖（需 Node `^24.22.3 \|\| >=26.13.1`）。 |
+| **移动端路由准入（`webServer.register` 的 `auth`）** | DSH `0.2.3` 起命名路由的默认准入门槛是 `required`，手机端没有浏览器 Cookie/Peer，`/m/api/*` 与 `/m/qr.png` 会在宿主层被 401（纯文本 `unauthorized`，不是插件的 JSON 错误）。插件给这两条路由显式声明 `auth: "anonymous"`，准入交回插件自身（Host 白名单 / 访问口令 / 跨站校验 / 登录限流 / `qr.png` 回环围栏全不变）；`0.2.2-rc.5` 的 `register()` 只做 `Map.set`、忽略该字段，旧宿主行为不变 |
 
-**声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <0.3.0`。宿主 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility()` 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 判定（**prerelease 参与比较**），因此该范围同时覆盖 `0.1.x`、`0.2.0-rc.*` 与 `0.2.x` 正式版，而 `0.3.0+` 会被判为不兼容。上界**只用于声明可安装边界**，功能路径仍按能力探测（ADR 0017），不按版本号做功能门禁。
+**Remote 接口核对**覆盖 0.1.2-rc.1、0.2.2-rc.5、0.2.3-alpha.3、0.2.3-alpha.4、0.3.0-rc.1、0.3.0-rc.4。分别从官方 npm 包提取 74、158、167、168、170、172 个端点名，测试检查插件使用的每组候选名。此项仅验证端点存在性。子代理列表走宿主目录，中断从旧版 `interruptByParent` 适配至新版 `interruptByUser`，新版调用前逐次校验父子关系。
+
+**安装兼容范围**由 package.json 的四个 DSH peer 与锁文件共同声明。npm 解析预发布版本需要显式区间，因此保留 0.2.0 至 0.2.3 各自的预发布分支，另加 `>=0.3.0-0 <0.3.0`。宿主加载器启用 `includePrerelease`。两种模式均接受 0.2.2-rc.5、0.2.3-alpha.4 和 0.3.0-rc.4，均以 `<=0.3.0` 为上界，拒绝 0.3.1 及其预发布版。版本范围只决定安装资格，具体功能按能力探测。
+
+DSH 0.3.0-rc.4 的 npm 包要求 Node.js `^24.22.3 || >=26.13.1`。桌面版使用随包提供的运行时。
+
+### 1.1 本轮内核核对（2026-12-23）
+
+在各自独立的 Windows Web profile 中运行官方 npm 版 DSH，使用 Node.js 24.22.3。先安装指定内核，再以 npm `--strict-peer-deps` 安装当前插件包。两组均使用隔离目录、回环地址、临时口令和本地模拟的 Messages 服务，不使用真实模型账号。
+
+| 内核 | 实际模型目录 | 诊断 | Web 接口与 SSE |
+|---|---|---|---|
+| [0.2.2-rc.5](https://www.npmjs.com/package/@deepseek-ai/dsh/v/0.2.2-rc.5) | `session/modelCatalog` | 11 项服务可用，9 项能力正常 | 新建会话、查询技能、读设置、上下文统计、轮次大纲通过 |
+| [0.3.0-rc.4](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.3.0-rc.4) | `models/catalog` | 11 项服务可用，9 项能力正常 | 同上，Team 能力与双端事件通道可用 |
+
+两组均检查新会话默认模型、消息发送、助手回复与轮次结束事件。未携带口令时返回 401，连续认证失败达到阈值后返回 429。测试未覆盖真实云端推理、Android 真机或桌面 GUI。手机环境诊断中的 `runtime.dshVersion` 读取宿主安装清单，无法获取时留空。
+
+- 冷启动时，部分 Web 路由会早于 `connection` 注册。新版网关首次取不到 Peer 时，插件在请求发出前最多等两秒。不会重放已提交的写操作。
+- `dsh-codex-connect` 由宿主按需安装，插件通过动态导入探测。把连接器列为可选 peer 仍可能使 npm 选择只兼容旧 DSH 的版本，导致新内核出现 `ERESOLVE`。未安装连接器不影响其余功能。
+- 仓库的旧版开发依赖用于离线回归。判断用户正在运行的内核请以环境诊断为准。
 
 **快速自检**：手机 App → 设置 → 环境诊断。`services` 一节列出每个内核服务是否存在；**v3.1.3+ 看 `checks.approvalMode`**（生效策略）与 **`checks.remoteEvents`**（`true` = `$events` 双端呈现通道就绪，`false` = both 降级 mobile 或配置即 mobile/desktop）；`notes` 说明当前审批策略实际语义与**任何非全绿的宿主能力**。
 
 **v3.1.6+ 新增两项宿主能力自检**（ADR 0017）：
 
 - `checks.hostCapabilities`：逐项给出三态——`ok` / `drift` / `missing`。`drift` 是**能力语义漂移**（服务在、调用不报错，但成员形状不是插件认识的样子），这正是 0.2.0 四处变更与 0.2.1 peer 收紧的形态，旧的两分法看不见它们。**`gateway.eventsPeer`（issue #34）** 专门覆盖"网关入口都在、但进程内 Peer 来源缺失"这一种漂移，原因码为 `gateway-peer-source-missing`。
+  - `models.catalog`（模型目录端点候选）：`ok` = 候选端点有一个成功应答；`missing` = 候选全被判「端点不存在」（`gateway/invocation-unavailable`）；`drift` = 其它网关错误，原因码 `models-arguments-invalid` / `models-result-invalid` / `models-rpc-unavailable`（`checks.hostCapabilityReasons` 里可见）。
 - `checks.hostGeneration`：插件**实际走了哪条代际路径**（`jobsCaller` / `settingsRead` / `wireStreamArgs` / `eventsPeer`），排查"为什么同一功能在两台机器上表现不同"时先看这里。`eventsPeer` 取值：`createPeer`（0.2.1+）/ `operatorPeer`（0.2.0 网关兜底）/ `legacy`（旧代 3 参开流不需要 peer）/ `none`（必失败）/ `unknown`（网关服务缺失，无法判定）。
+  - `modelsEndpoint`：实际生效的模型目录端点（`session/modelCatalog` / `models/catalog` / `untried` = 本进程尚未调用 / `none` = 候选全不可用）；`modelsEndpointCandidates` 同时下发候选序列，便于人工核对插件到底在找哪些名字。
 
 `services.apiProxy` / `checks.respondBridge` / `checks.frameBridge` **已随 v3.1.6 删除**：该服务自 `0.1.2-rc.1` 起就不存在，保留它们只会让人以为有一条可用的旧代降级通道。同样地，`/m/api/respond` 在待办不在本地清单时返回 `404 respond-not-pending`（此前返回 `503` 并归咎于"内核过旧"，属误导——真实原因通常是"另一端已先答"或"已超时"）。
 
@@ -48,7 +71,7 @@
 | `sessions` | 会话列表/touch/创建/停止 | 硬依赖（内核核心） | 移动端会话功能不可用 |
 | `agents` | 会话创建、状态 | 硬依赖（内核核心） | 同上 |
 | `workspaceRegistry` | 工作区列表、会话归档（与 PC 端同一份状态） | 软依赖 | 归档/工作区筛选不可用；App 回退为 cwd 前缀分组（旧版兼容路径） |
-| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断 |
+| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`）与 `agentTeam`（团队开关） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断。形状探测：0.2.x 读公开的 `registrations.has(key)`；0.3.0 起该字段收成私有 `viewCells`（条目 `{def,cells,refs}`，只认 `Number.isSafeInteger(refs) && refs > 0`），两者都缺或读取抛错才判 false |
 | `agentTeams` + `agentTeam` 投影（0.2.1-rc.2+） | 智能体团队模式读写（PC 端模型菜单同款开关，v3.4） | 可选 | **服务或投影缺一即视为不支持**：`capabilities.teamMode.supported=false`、`config.teamMode=null`，App 隐藏开关；其余功能不受影响。子代理会话（`header.origin === "subagent"`）不下发，App 按 `origin` 二次校验；fork 是新的根，照常可切换 |
 | `messageFeedback` | 消息 👍/👎（与 PC 端同一份） | 软依赖 | 反馈菜单隐藏/报错 |
 | `approval` | 权限策略读取（`setPolicy` 仅当存在时调用） | 可选 | 跳过策略写入 |
@@ -57,9 +80,9 @@
 | `approval/request`·`user-questions/request` 瀑布（0.1.2-rc.1+） | Agent 作用域 Cordis 瀑布，插件 answerer 应答（0.1.2 移除了 apiProxy 后的新机制） | 软依赖 | 手机弹窗功能不受影响；该机制是问询/审批的**唯一**现行路径 |
 | `typertGateway` `$events` 远程事件（0.1.2-rc.1+，`both` 模式） | 插件进程内 $events 客户端：瀑布经内核转发到网关后与桌面 GUI 同收事件副本、先答生效（issue #9 双端呈现） | 可选（v3.1.3） | `approvalMode: both` 自动降级为 mobile（手机在线独占），日志与诊断 notes 说明；**0.2.1+ 还要求显式进程内 Peer（§2.6）** |
 
-> ⚠ **approvalMode（v3.1.3，issue #9）语义**：`both`（默认）= 桌面 GUI 与手机同时弹卡、任一端先答即生效、另一端自动收卡（对齐 v3.1.1 帧桥体验；仅 0.1.2-rc.1+ 网关可用，旧宿主自动降级 mobile）；`mobile` = 手机在线独占应答（v3.1.2 行为），离线交桌面 GUI；`desktop` = 一律交桌面 GUI（手机不弹卡）。手机在场时待办 120s 无应答 fail-close（`unavailable` / 问询跳过），与 v3.1.2 一致。配置于 `cordis.patch.yml` → mobile-remote 行 `config.approvalMode`，重启生效。
+> ⚠ **approvalMode（v3.1.3，issue #9）语义**：`both`（默认）= 桌面 GUI 与手机同时弹卡、任一端先答即生效、另一端自动收卡；`mobile` = 手机在线独占应答（v3.1.2 行为），离线交桌面 GUI；`desktop` = 一律交桌面 GUI（手机不弹卡）。手机在场时待办按 `config.pendingTimeoutMs`（默认 1 小时）无应答 fail-close（`unavailable` / 问询跳过）。配置于 `cordis.patch.yml` → mobile-remote 行 `config.approvalMode`，重启生效。
 >
-> ⚠ **apiProxy 帧桥已于 v3.1.6 整块删除**（issue #19）：该服务自 `0.1.2-rc.1` 起已从内核移除，`0.1.5` 与 `0.2.0` 内核树内均 0 命中。保留它的唯一效果是让读者以为存在一条可用的旧代降级通道。目前**两代宿主都不存在**该服务，问询/审批一律走上表的两个瀑布 + `$events` 双端呈现。
+> ⚠ **手机离线时待答条目没有时间上限**：`$events` 不可用时的本地接管（fallback）与 `$events` 路径同语义——手机离线时**不 arm 任何超时**，提问不会在数分钟后被取消、审批也不会自动 rejected；条目保留到内核结算 / 另一端先答 / Agent Context 释放 / 容量逐出（`PENDING_ENTRIES_MAX = 200`，条目与回放帧成对清理）。这与 DSH 本体一致：网关 `pendingRemoteEvents` 无 TTL（只在结算/取消/Context 释放时删），内核 `ask_user_question` 超时也只是先返回 pending 结果给模型、提问本身仍然有效。**容量逐出与插件卸载都按条目来源收尾**：本地接管条目以结算收尾——审批 `rejected`、提问 `UserQuestionError`（`ASK_CANCELLED`）拒绝，并广播 `*/resolved`，不能只删 Map 让 waterfall promise 永久悬挂；`$events` 条目的结算权在网关，只清 timer/回放帧并向手机广播 `resolved` 撤卡帧（`outcome: "cancelled"`），**绝不调用**网关桥接的 `settle/reject`。`config.offlineHoldMs` 仅保留「是否允许离线接管」（`> 0` 启用，`0` = 恢复「离线一律交桌面 GUI」），其数值不再作为等待上限。bootstrap 与 SSE hello 的 `capabilities.hold` 声明 `offlineNoTimeout: true` 且 `offlineMs: 0`（0 = 无上限）；旧宿主无该位时 App 保持旧行为。在线路径不变：手机在场仍按 `pendingTimeoutMs`（默认 1 小时）fail-close。
 
 ### 2.2 事件与 RPC
 
@@ -70,7 +93,7 @@
 | `sessionQuery.observeSession`（可选） | 投影感知的会话观察（轮次大纲，轮次导航） | 不存在时 `/m/api/turn-outline` 显式返回 `capability-missing`；不把「宿主不支持」误报成「该会话没有轮次」 |
 | `ctx.on("agent/status")` | 状态点（绿/橙） | 同上 |
 | `typertGateway`（`invokeRpc` / `stream` / `openWireStream` / `dispatchRpc`） | 全部内核 RPC 与 `$events` 双端审批通道 | **0.2.1 起必须显式传活 Peer（§2.6）**；漏传/传错时返回 `gateway/internal: …reading 'signal'`，由错误映射转成业务错误码（不再静默） |
-| `session.models` RPC | 模型目录（App 模型选择器） | 失败 → 目录为空，App 隐藏模型胶囊 |
+| `session.models` RPC（候选：`session/modelCatalog` → `models/catalog`） | 模型目录（App 模型选择器） | 0.2.3-alpha.4 删除了旧名，插件按候选序探测、只对 `gateway/invocation-unavailable` 回退，载荷恒为 `{}`（零参数端点，透传 `sessionId` 会 400 `gateway/arguments-invalid`）；两端点都不可用时 `/catalog` 仍 200 但下发增量字段 `modelsUnavailable{code,endpoint}`，诊断 `hostCapabilities["models.catalog"]` 报 `missing`、`hostGeneration.modelsEndpoint` 为 `none`，App 不再只显示「暂无模型」而无法归因 |
 | `settings.update`（`agent-presets` / `permission` 命名空间） | 默认预设修改 | 与 PC 端同一写入通道；命名空间变更会导致设置失败（App 报错提示） |
 | `session.fork` | 消息分支 | 内核接口变化 → fork 失败提示 |
 | `agent.followup` / `session.cancel` | 发消息/停止 | 同上 |

@@ -15,6 +15,8 @@ import 'models.dart';
 import 'turn_tail.dart';
 import 'git_models.dart';
 import 'turn_outline.dart';
+import 'context_stats.dart';
+import 'host_settings.dart';
 
 /// issue #94：/workspace-image 返回的图片字节。
 class WorkspaceImageData {
@@ -200,6 +202,31 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   /// `tools` 是电脑端实际投影的工具名集合，App 逐工具判定是否启用专用卡。
   ToolCardsCapabilities toolCardsCapabilities = const ToolCardsCapabilities();
 
+
+  /// 宿主待办等待上限能力位（`capabilities.hold`）。
+  ///
+  /// 旧宿主不下发 / 形状不符 → null，访问器同样返回 null，行为等价旧版
+  /// （三态语义：null = 宿主没声明，false = 宿主明确声明否）。
+  HoldCapabilities? holdCapabilities;
+
+  /// 在线 fail-close 等待上限（毫秒）；旧宿主未声明 → null。
+  int? get holdOnlineMs => holdCapabilities?.onlineMs;
+
+  /// 宿主是否显式声明「离线不按时间取消」；旧宿主未声明 → null（保持旧行为）。
+  bool? get holdOfflineNoTimeout => holdCapabilities?.offlineNoTimeout;
+
+  /// 宿主是否在手机离线时仍创建（接管）待办条目；旧宿主未声明 → null。
+  bool? get holdOfflineTakeover => holdCapabilities?.offlineTakeover;
+
+  /// 统一解析 `capabilities.hold`（bootstrap 与 SSE hello 同判据、同形状）。
+  ///
+  /// 整项缺失 / 形状不符 → 清成 null（不能保留上一个宿主的旧值）；
+  /// `offlineMs: 0` 必须保留为 0（= 无时间上限），绝不可解释成立即取消。
+  void applyHoldCapabilities(Object? capabilities) {
+    holdCapabilities = HoldCapabilities.tryParse(
+      capabilities is Map ? capabilities['hold'] : null,
+    );
+  }
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
@@ -390,6 +417,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
           ? Map<String, dynamic>.from(capabilities['toolCards'] as Map)
           : null,
     );
+    // 待办等待上限能力位；旧宿主缺失/形状不符 → null（等价旧行为）。
+    applyHoldCapabilities(capabilities);
   }
 
   /// 连接成功后收集电脑全部地址（/api/bootstrap 的 server.urls 含 Tailscale/ZeroTier 等虚拟网段 IP）。
@@ -1561,7 +1590,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   /// [refresh] 为 true 时绕过电脑端 60 秒运行期缓存，用于详情页手动刷新。
   Future<UsageSnapshot> accountUsage({
     bool refresh = false,
-    Duration timeout = const Duration(seconds: 30),
+    // GitHub #113：服务端 OpenCode Go 多账号整体预算 60s；客户端 90s 避免先于服务端超时。
+    Duration timeout = const Duration(seconds: 90),
   }) async {
     final path = refresh
         ? '/api/account-usage?refresh=1'
@@ -1589,6 +1619,38 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
       ...(data['usage'] as Map<String, dynamic>? ?? {}),
       if (data['contextWindow'] != null) 'contextWindow': data['contextWindow'],
     };
+  }
+
+  /// 当前会话上下文四量统计（只读投影；issue #158）。
+  ///
+  /// 四块（pressure / breakdown / tokenUsage / timing）各自独立降级：
+  /// 宿主缺该块就省略字段，不返回 0 冒充。旧宿主无该端点 → 404，
+  /// 由调用方按"不支持"处理（回退 /usage 的 pressureTokens）。
+  Future<ContextStatsSnapshot> contextStats(String sessionId) async {
+    final data = await getJson(
+      '/api/context-stats?sessionId=${Uri.encodeQueryComponent(sessionId)}',
+      timeout: const Duration(seconds: 10),
+    );
+    return ContextStatsSnapshot.fromJson(data);
+  }
+
+  /// 电脑端 DSH 设置（只读；固定白名单在宿主侧冻结）。
+  ///
+  /// 本方法不做任何字段筛选、不猜 schema、不补默认值；响应里没有的项就是不可见。
+  /// 旧宿主没有该端点（404/405）→ `unsupported` 整页降级，不当网络失败。
+  Future<HostSettingsView> hostSettings() async {
+    try {
+      final data = await getJson(
+        '/api/host-settings',
+        timeout: const Duration(seconds: 12),
+      );
+      return HostSettingsView.fromJson(data);
+    } on ApiException catch (e) {
+      if (e.status == 404 || e.status == 405) {
+        return HostSettingsView.unsupported('endpoint-missing');
+      }
+      rethrow;
+    }
   }
 
   /// 移动端动作注册表（插件提供）。

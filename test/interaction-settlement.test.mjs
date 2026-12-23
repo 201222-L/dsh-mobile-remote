@@ -85,7 +85,7 @@ const APPROVAL_FRAME = {
 };
 
 /** 假宿主 ctx + 假 typertGateway（记录发往内核的 endpoint/args）。 */
-function createHarness({ agents, goals, workspaceRegistry, frames = [] } = {}) {
+function createHarness({ agents, goals, workspaceRegistry, frames = [], subagents, invoke, authToken = CONFIG.authToken } = {}) {
 	const routes = [];
 	const provided = new Map();
 	const logs = { warn: [], info: [] };
@@ -94,9 +94,11 @@ function createHarness({ agents, goals, workspaceRegistry, frames = [] } = {}) {
 	if (agents !== undefined) provided.set("agents", agents);
 	if (goals !== undefined) provided.set("goals", goals);
 	if (workspaceRegistry !== undefined) provided.set("workspaceRegistry", workspaceRegistry);
+	if (subagents) provided.set("subagents", subagents);
 	provided.set("typertGateway", {
 		async invokeRpc(endpoint, payload) {
 			rpcCalls.push({ endpoint, args: payload?.args });
+			if (invoke) return invoke(endpoint, payload.args);
 			return { ok: true, value: {} };
 		},
 		async dispatchRpc(endpoint, payload) {
@@ -130,7 +132,7 @@ function createHarness({ agents, goals, workspaceRegistry, frames = [] } = {}) {
 		inject() {},
 		waterfall: async () => "unavailable",
 	};
-	const dispose = apply(ctx, CONFIG);
+	const dispose = apply(ctx, { ...CONFIG, authToken });
 	return {
 		route: routes.find((route) => route.path === "/m/api").handler,
 		rpcCalls,
@@ -141,8 +143,9 @@ function createHarness({ agents, goals, workspaceRegistry, frames = [] } = {}) {
 }
 
 /** 直接驱动注册的 /m/api 处理器（GET/POST 皆可）。 */
-async function call(route, { url, method = "GET", body } = {}) {
+async function call(route, { url, method = "GET", body, remote } = {}) {
 	const req = new FakeRequest(url, method);
+	if (remote) req.socket.remoteAddress = remote;
 	const res = new FakeResponse();
 	const finished = new Promise((resolve) => res.once("finish", resolve));
 	route(req, res);
@@ -245,6 +248,39 @@ test("subagent.* → 内核 subagents/* 命名空间与 wire 字段", async () =
 		});
 	} finally {
 		harness.clean();
+	}
+});
+
+test("子代理中断按宿主契约回退，每次校验归属，只发送 childSessionId", async () => {
+	const harness = createHarness({
+		subagents: { listChildren: async (parent) => parent === "p" ? [{ id: "c" }] : [] },
+		invoke: (endpoint) => endpoint === "subagents/interruptByParent"
+			? { ok: false, error: { code: "gateway/invocation-unavailable" } }
+			: { ok: true, value: {} },
+	});
+	const interrupt = (parentSessionId) => call(harness.route, {
+		url: "/m/api/subagents/interrupt", method: "POST", body: { parentSessionId, childSessionId: "c" },
+	});
+	try {
+		assert.equal((await interrupt("p")).status, 200);
+		assert.deepEqual(harness.rpcCalls.at(-1), {
+			endpoint: "subagents/interruptByUser", args: { childSessionId: "c" },
+		});
+		assert.equal((await interrupt("other")).status, 404);
+		assert.equal(harness.rpcCalls.length, 2);
+	} finally { harness.clean(); }
+});
+
+test("中断失败时不重试写操作，无法验证父子关系时不下发", async () => {
+	for (const [code, status] of [["gateway/arguments-invalid", 400], ["gateway/invocation-unavailable", 404]]) {
+		const harness = createHarness({ invoke: () => ({ ok: false, error: { code } }) });
+		try {
+			const result = await call(harness.route, {
+				url: "/m/api/subagents/interrupt", method: "POST", body: { parentSessionId: "p", childSessionId: "c" },
+			});
+			assert.equal(result.status, status);
+			assert.equal(harness.rpcCalls.length, 1);
+		} finally { harness.clean(); }
 	}
 });
 
@@ -491,4 +527,15 @@ test("/files/upload：文件名黑名单含 NUL", async () => {
 	} finally {
 		harness.clean();
 	}
+});
+
+test("未配置移动端口令时只允许本机访问", async () => {
+	const harness = createHarness({ authToken: "" });
+	try {
+		const url = "/m/api/diagnostics";
+		assert.equal((await call(harness.route, { url })).status, 200);
+		const denied = await call(harness.route, { url, remote: "192.0.2.10" });
+		assert.equal(denied.status, 403);
+		assert.equal(denied.body.error, "loopback-only");
+	} finally { harness.clean(); }
 });

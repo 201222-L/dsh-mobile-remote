@@ -6,7 +6,7 @@
 ## 1. 通用约定
 
 - **内容类型**：JSON API 一律 `application/json; charset=utf-8`；错误统一 `{ "error": string, "detail"?: string }`。
-- **鉴权**：`authToken` 配置为空 → 无鉴权；非空 → 除 `GET /m/api/qr-config`（仅 loopback）外，所有端点要求凭证。
+- **鉴权**：`authToken` 配置为空 → 仅允许回环来源，远程请求返回 `403 loopback-only`；非空 → 除 `GET /m/api/qr-config`（仅 loopback）外，所有端点要求凭证。
 - **凭证形式**（二选一，任一通过即可）：
   - 请求头：`X-Mobile-Token: <token>`（App 使用）
   - Cookie：`dsh_mobile_token=<token>`（兼容保留，无登录入口）
@@ -45,7 +45,7 @@
 | GET/POST | `/m/api/directories` | 目录浏览/新建文件夹 | 是 |
 | GET | `/m/api/diagnostics` | 环境诊断 | 是 |
 | GET | `/m/api/balance` | DeepSeek 官方余额 | 是 |
-| GET | `/m/api/account-usage` | 用量与额度（DeepSeek / Codex / OpenCode Go） | 是 |
+| GET | `/m/api/account-usage` | 用量与额度（DeepSeek / Codex / OpenCode Go；多账号只读投影） | 是 |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only） | 否（loopback） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设 | 是 |
 | GET/POST | `/m/api/llm-providers` | 模型提供商列表 / 保存配置（v2.6） | 是 |
@@ -57,6 +57,10 @@
 | POST | `/m/api/subagents/interrupt` | 中断子代理（v2.7，`subagent.interrupt`） | 是 |
 | GET/POST | `/m/api/goal` | 当前目标 / 创建·暂停·继续·完成（v2.7，goal RPC 同源） | 是 |
 | GET/POST | `/m/api/commands` | 斜杠命令目录/执行（v2.8.0；v2.8.2 适配内核 0.1.1-rc.2 四参签名，服务缺失优雅降级） | 是 |
+| GET/HEAD | `/m/api/context-stats` | 会话上下文四块统计（pressure / breakdown / tokenUsage / timing，只读；缺块省略） | 是 |
+| GET/HEAD | `/m/api/host-settings` | 电脑端设置只读投影（宿主固定白名单 + 三层脱敏，永不写入） | 是 |
+| GET/HEAD | `/m/api/skills` | 技能目录（会话 cwd 作用域；只下发 name/description/whenToUse/modelInvocable，缺失降级为 `unavailable`） | 是 |
+| GET/HEAD | `/m/api/git/tags` | 仓库 tag 列表（只读；annotated 元数据、非 commit 目标标注、最多 5000 条） | 是 |
 
 ## 3. 端点详述（v1 既有端点）
 ### 3.1 GET /m/api/bootstrap
@@ -94,6 +98,7 @@
 - `urls`：按优先级排列——默认「局域网私有地址优先」（`10./192.168.x` → `172.16-31` → Tailscale CGNAT `100.64/10` → 其他），首个非 internal IPv4 在前，loopback 最后；**仅当机器上没有任何局域网私有地址时**，才把 Tailscale CGNAT 提到最前（issue #49，避免校园网/热点等场景选出不可达地址）；`port` 来自 `ctx.webServer.port`。v3.0.0：`lanBridge` 监听成功时首选地址为桥地址（`http://<IP>:<lanBridge.port>`，端口默认 3080），回环 webserver 地址仅作本机自连兜底。
 - `agents[].status`：`"running" | "idle"`（映射自 agent 状态与最近事件推断）。
 - `capabilities.turnOutline`：轮次大纲能力位（轮次导航）。宿主**真的注册了** `turnOutline` 投影单元、且投影感知观察面（`sessionQuery.observeSession`）可用时，返回 `{ "version": 1, "supported": true, "unloaded": true, "truncated": true }`——`unloaded` 表示未加载轮次也可跳转、`truncated` 表示超过体积上限会显式截断；否则返回 `{ "version": 1, "supported": false }`。**不按宿主版本号推断**：旧宿主/裁剪宿主显式声明不支持，App 据此退回「只用已加载轮次」的降级行为。SSE hello 的同名字段与该处**同判据、同形状**（见 §3.6 与 §6.18）。
+- `capabilities.hold`：手机端待办（提问/审批）等待上限。本次起增加离线语义：`{ "version": 1, "onlineMs": 3600000, "offlineMs": 0, "offlineNoTimeout": true, "offlineTakeover": true }`。`onlineMs` 是在线 fail-close 上限（跟随 `pendingTimeoutMs`，默认 1 小时）；`offlineNoTimeout: true` 表示手机离线时**不按时间取消**提问/审批，此时 `offlineMs` 固定为 `0`——**0 = 无时间上限，不是立即取消**；App 读到 `offlineNoTimeout === true` 时不得展示「离线 5 分钟后取消」类倒计时/提示，缺该位（旧宿主）时保持旧行为。`offlineTakeover` 表示离线时手机侧是否仍建条目（由 `offlineHoldMs > 0` 决定；`false` = 离线一律交桌面 GUI）。离线条目靠结算 / 另一端先答 / Context 释放 / 容量逐出清理；容量逐出与插件卸载均按条目来源收尾：本地接管条目结算（审批 `rejected`、提问 `UserQuestionError`），`$events` 条目只撤卡（`resolved` + `outcome: "cancelled"`）、结算权仍归网关（见 §3.6 与 `docs/09-compatibility.md`）。bootstrap 与 SSE hello 同判据、同形状。
 - 未认证：`401`（见通用约定）。
 ### 3.2 POST /m/api/send
 **请求**
@@ -264,7 +269,7 @@
 | `turn/end` | `{ turn: number, reason: object }` |
 | 其他 | 保留 `type`、`seq` 和详情指针；调试模式展开无损数据 |
 
-**控制帧**：连接建立后立即 `data: {"type":"hello","serverTime":...,"capabilities":{"eventTimeline":{...},"turnOutline":{...}}}`；每 25s `: ping` 注释行。bootstrap 同样返回这两项能力；`turnOutline` 与 bootstrap 同判据、同形状（见 §6.18），客户端应按能力协商而不是按版本号猜测。
+**控制帧**：连接建立后立即 `data: {"type":"hello","serverTime":...,"capabilities":{"eventTimeline":{...},"turnOutline":{...},"hold":{...}}}`；每 25s `: ping` 注释行。bootstrap 同样返回这些能力；`turnOutline`、`hold` 与 bootstrap 同判据、同形状（见 §3.1、§6.18），客户端应按能力协商而不是按版本号猜测。
 **错误语义**：鉴权失败在连接建立阶段以 `401` HTTP 状态返回（EventSource 会触发 error 事件，客户端转登录态）。
 
 ### 3.6b SSE 帧类型汇总（v2.3+ 扩展）
@@ -325,10 +330,13 @@
 | POST | `/m/api/directories` | 新建文件夹（v2.1） |
 | GET | `/m/api/diagnostics` | 环境诊断（服务端端点实测，v2.1） |
 | GET | `/m/api/balance` | DeepSeek 官方余额（服务端代查，v2.1） |
-| GET | `/m/api/account-usage` | 用量与额度（服务端代查，v3.2） |
+| GET | `/m/api/account-usage` | 用量与额度（服务端代查，多账号只读投影，v3.2；GitHub #113） |
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
+| GET/HEAD | `/m/api/context-stats` | 会话上下文统计：pressure / breakdown / tokenUsage / timing（只读，缺块省略） |
+| GET/HEAD | `/m/api/host-settings` | 电脑端设置只读投影（固定白名单 + 三层脱敏，`writable` 恒为 `false`） |
+| GET/HEAD | `/m/api/skills` | 技能目录（只读；按会话 cwd 列举 user-invocable 技能，目录缺失降级为 `unavailable`） |
 
 > **路径风格约定（v3.1.1，issue #5）**：`GET /m/api/directories?path=`、`POST /m/api/directories {path}` 与
 > `POST /m/api/sessions {cwd}` 的路径允许按客户端平台习惯传分隔符（Windows `\` / WSL·Linux·macOS `/`）；
@@ -382,6 +390,13 @@
 ```
 
 `models[].reasoning` 来自内核模型目录，只对该模型有效；没有该字段表示不支持显式强度。`reasoning.defaultEffort` 可以缺省，此时由提供商决定；`off` 是具体等级而不是“跟随默认”。顶层 `reasoningEfforts` 是历史上的跨模型并集，仅为兼容已发布接口保留；客户端必须按当前模型取能力，不能据此绘制或验证当前模型的按钮。`defaults.provider/model` 是部署默认模型，不是第一个活动会话上次使用的模型。目录通常缓存 15 秒；选择失败后的 `GET /m/api/catalog?refresh=1` 绕过缓存，以便重新展示该模型的最新能力。权限、Agent 预设来自对应宿主服务。
+
+**`modelsUnavailable`（0.2.3-alpha.4 端点迁移，纯增量字段）**：模型目录取不到时才出现，形状 `{ "code": "gateway/invocation-unavailable", "endpoint": "models/catalog" }`。
+
+- 背景：`0.2.3-alpha.4` 把内核端点 `session/modelCatalog` 改名为 `models/catalog`；旧客户端视图里这类失败会被吞成 **200 + `models: []`**（"暂无模型"），用户无法区分"端点用不了"和"没配模型"。插件改为按候选序探测（旧名优先，只对 `gateway/invocation-unavailable` 回退），并把最后一次失败原因随目录一起下发。
+- 语义：`code` 是内核错误码或 `model-catalog-failed`；`endpoint` 是最后一个尝试的端点（`untried` = 还没调用过）。成功时该字段**不出现**，旧客户端忽略它即可。
+- 归因入口：`/m/api/diagnostics` 的 `checks.hostCapabilities["models.catalog"]`（`ok` / `missing` / `drift`）、`checks.hostCapabilityReasons["models.catalog"]` 与 `checks.hostGeneration.modelsEndpoint`。
+
 ### 6.3 GET /m/api/session-config
 
 ```json
@@ -530,11 +545,16 @@
 
 ### 6.11b GET /m/api/diagnostics（宿主能力自检字段）
 
+`runtime.dshVersion` 为当前宿主安装清单中的内核版本。缺少清单或版本格式无效时返回空字符串，旧插件可缺省该字段。App 在环境诊断中显示该值，独立于插件版本。
+
 环境诊断在 `checks` 下提供宿主兼容自检（ADR 0017，**纯增量字段，旧 App 忽略即可**）：
 
 - `checks.hostCapabilities`：逐项三态 `ok` / `drift` / `missing`。`drift` = 能力语义漂移（服务在、调用不报错、成员形状或实参语义已变）。包含 `jobs.callerShape`、`jobs.eventsApi`、`settings.read`、`gateway.wireStream`、`gateway.eventsPeer`（issue #34，0.2.1 的进程内 Peer 来源）、`permissionPresets.apply`、`permissionPresets.catalog`、`workspaceRegistry.stateWrite`。
+  - `models.catalog`（模型目录端点候选）：候选 `session/modelCatalog` → `models/catalog` 有一个成功应答为 `ok`；候选全被判 `gateway/invocation-unavailable` 为 `missing`；其它网关错误为 `drift`，原因码见下一条。
 - `checks.hostCapabilityReasons`：仅对 `drift` 项给出的允许清单原因码（如 `settings.read` 的 `settings-get-threw`；`gateway.eventsPeer` 的 `gateway-peer-source-missing`）。
+  - `models.catalog` 的取值：`models-endpoint-missing` / `models-arguments-invalid` / `models-result-invalid` / `models-rpc-unavailable`。
 - `checks.hostGeneration`：插件实际走到的代际路径——`jobsCaller`（`sessionId` / `agent`）、`settingsRead`（`describe` / `get`）、`wireStreamArgs`（`controlArg` / `legacyArg`）、`eventsPeer`（`createPeer` / `operatorPeer` / `legacy` / `none` / `unknown`）。
+  - `modelsEndpoint`：实际生效的模型目录端点（`session/modelCatalog` / `models/catalog` / `untried` = 本进程尚未调用 / `none` = 候选全不可用）；`modelsEndpointCandidates` 同时下发候选序列，便于核对插件在找哪些端点名。
 - `checks.remoteEvents` / `checks.approvalMode`：`$events` 双端审批通道是否就绪与实际生效的审批呈现策略。
 
 详见 `docs/09-compatibility.md` §2.5/§2.6。
@@ -618,7 +638,7 @@
 请求: { "parentSessionId": "…", "childSessionId": "…" }
 响应: { "ok": true }
 ```
-- 映射内核 `subagent.interrupt`（payload `{ parentSessionId, childSessionId, mode: "continuable" }`）
+- 旧内核使用 `subagents/interruptByParent`。仅在网关明确报告端点缺失时，改用 `subagents/interruptByUser`。新接口只收 `childSessionId`，插件每次先从会话头或子代理目录核验父子关系，无法确认返回 `404 subagent-not-found`。
 
 **GET `/m/api/goal?sessionId=…`** — 当前目标（无目标返回 `{ "goal": null }`）
 ```json
@@ -663,9 +683,9 @@
 - `commands.execute` 外层套 `AbortSignal.timeout(15000)`：15s 是**整个命令**的上限。`/compact` 之类会等一次完整的 LLM 摘要，长会话可能超时 → `504 commands-execute-failed`；客户端此时**不能断言失败**（结果未知）
 - `result` 为内核 settle 对象（`commandId` + `result.{kind,text}`），与 PC 端一致
 
-### 6.16 GET /m/api/account-usage（用量与额度，v3.2）
+### 6.16 GET /m/api/account-usage（用量与额度，v3.2；多账号只读投影，GitHub #113）
 
-服务端并发查询三个固定来源，凭据只在电脑端解析和使用；手机端只接收成功来源的脱敏投影。默认使用电脑进程内 60 秒快照；详情页顶部刷新使用 `?refresh=1` 绕过快照并发起一轮新的查询（2 秒内重复刷新受保护）。来源固定按 DeepSeek → Codex → OpenCode Go 排列，未配置/未登录来源不返回，已配置但本次查询失败的来源也不返回。
+服务端并发查询三个固定来源，凭据只在电脑端解析和使用；手机端只接收成功来源的脱敏投影。默认使用电脑进程内 60 秒快照；详情页顶部刷新使用 `?refresh=1` 绕过快照并发起一轮新的查询（2 秒内重复刷新受保护）。来源固定按 DeepSeek → Codex → OpenCode Go 排列，未配置/未登录来源不返回；**来源级**查询失败也不返回并计入 `failedCount`/`failures`。账号级失败（见下方 `accounts[]`）与来源级失败分层：账号级失败保留来源卡片、不隐藏来源、不计入 `failedCount`。
 
 ```json
 {
@@ -686,6 +706,23 @@
       "individualLimit": { "limit": "100", "used": "28", "remaining": "72", "remainingPercent": 72 }
     },
     { "id": "opencode-go", "title": "OpenCode Go", "kind": "quota",
+      "accounts": [
+        { "id": "acc-lab", "label": "personal-lab", "active": false, "available": true,
+          "windows": [
+            { "window": "5h", "remainingPercent": 38 },
+            { "window": "weekly", "remainingPercent": 62 },
+            { "window": "monthly", "remainingPercent": 88 }
+          ] },
+        { "id": "acc-work", "label": "work-main", "active": true, "available": true,
+          "windows": [
+            { "window": "5h", "remainingPercent": 91 },
+            { "window": "weekly", "remainingPercent": 83 },
+            { "window": "monthly", "remainingPercent": 76 }
+          ] },
+        { "id": "acc-archive", "label": "team-archive", "active": false, "disabled": true, "available": false },
+        { "id": "acc-team", "label": "team-shared", "active": false, "available": false,
+          "failure": "needs-relogin" }
+      ],
       "windows": [
         { "window": "5h", "remainingPercent": 91 },
         { "window": "weekly", "remainingPercent": 83 },
@@ -696,10 +733,23 @@
 }
 ```
 
-- Codex 通过 `dsh-codex-connect` 的 `OpenAICodexCredentialStore`、`openAICodexAuthStatus` 与 `readOpenAICodexRateLimits` 查询同一份当前活动账户快照；若 Codex 配置启用代理，额度请求复用其 `OpenAICodexProxyManager`，代理不可用时不直连；不读取/复制 OAuth 文件，不返回 token。
-- OpenCode Go 优先读取 `llm-pi-ai` 的 `opencode-go.apiKeyEnv`，其次读取 `llm-pi-ai/opencode-go` API-key record，再回退 `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY`；请求固定发送到官方 `GET https://opencode.ai/zen/go/v1/usage`，不接受任意 baseURL。`percent` 转换为 `remainingPercent = 100 - percent`，`rate-limited` 窗口仍保留并标记 `limited: true`。
-- `failedCount` 只统计“已配置但本次查询失败”的来源；未配置来源不算失败。`failedCount > 0` 时 App 显示汇总提示，不显示失败来源细节。
-- 查询快照在电脑进程内缓存 60 秒并共享并发请求；手动 `refresh=1` 的连点在 2 秒内复用快照；不写手机或电脑持久化文件。配额窗口不相加，有限 Credits 和个人消费上限分别展示。
+- **多账号 `accounts[]`（GitHub #113，可选字段）**：DeepSeek 永不返回该字段；Codex / OpenCode Go 在具备多账号能力时返回。旧 App 忽略该字段，仍读取来源顶层字段（活动账号摘要，保持 v3.1.5 兼容）；新 App 仅在 `accounts.length > 1` 时显示账号选择器，单账号/无 `accounts[]`（旧插件）沿用现有 UI。账号项字段：
+  - `id`：不透明稳定键、来源内唯一（Codex `accountKey`；OpenCode Go 设置的账号 `id`；OpenCode Go 合法历史 legacy 条目由 `apiKeyEnv` 派生稳定哈希 `legacy-<32hex>`）。OpenCode Go 普通 id 若含 ref、完整邮箱、token 或路径等敏感信息，服务端稳定不透明化为 `account-<32hex>`（保持投影唯一）；不得使用 token/凭据 ref 作为 id，也不返回 `apiKeyEnv` 原文。
+  - `label`：非空脱敏显示名（Codex `displayName`；OpenCode Go `account.name`，空名或会泄露 ref 时回退 `Account N`）。显示名含完整邮箱时就地遮罩（先脱敏再截断）：本地部分保留前 2 字符 + `••`、域名保留，如 `ahu.marktrue@qq.com` → `ah••@qq.com`；本地部分仅 2/1 字符时只保留 1/0 字符，确保不出现完整本地部分；非邮箱名（如 `Opencode-HomePC`/`work-main`）保持原样，同前缀邮箱账号仍由唯一 `id` 区分。若 label 遮罩后仍含 ref、token 或路径等敏感内容，则用 `Account N` 序号兜底。
+  - `maskedEmail`（可选，Codex）：脱敏邮箱；上游若意外给出完整邮箱，服务端兜底遮罩，响应绝不出现完整邮箱。
+  - `active`：bool，每来源至多一个 `true`（Codex 取插件 `active`；OpenCode Go 按 0.7.3 `previewRefOf` 公式：`A=accounts`、`E=A.filter(x => x.enabled !== false)`、`r=apiKeyEnv || "OPENCODE_API_KEY"`、`a=A.find(x => x.apiKeyEnv === r) ?? A[0]`、`p=E.find(x => x.apiKeyEnv === a.apiKeyEnv) ?? E[0]`，仅 `p` 标 `active:true`；停用账号永不为 active，`E` 为空（全停用）时没有任何 active、不回退首项；活动判定不依赖额度成功与否）。
+  - `available`：bool；成功账号为 `true`，可带与来源顶层同构的 `windows` / `credits?` / `individualLimit?`；失败/占位账号为 `false` 且不带配额字段。OpenCode Go **停用账号**固定为 `{id,label,active:false,disabled:true,available:false}`（不查询、无 `failure`/`windows`/`credits`/`individualLimit`）；启用账号省略 `disabled` 字段。
+  - `failure`：稳定原因码（成功省略）：`unsupported-multi-account`（Codex 非活动账号占位）| `needs-relogin`（Codex 重新登录）| `missing-credential`（无可用凭据）| `timeout`（查询超时）| `provider-unavailable`（其它错误统一归入；不返回原始异常、HTTP 原文、路径或凭据）；停用账号不带 `failure`（由 `disabled` 表达，不伪造失败）。
+  - 查看只读：服务端不调用 activate/写接口，不改变宿主活动账号；App 切换账号只改变卡片展示，不发起写请求、不持久化选择。
+  - **停用账号（OpenCode Go，GitHub #113）**：配置了多账号（`accounts` 非空）时始终返回来源与按设置顺序排列的 `accounts[]`；仅 `enabled !== false` 的启用账号进入凭据解析/查询队列（停用账号不调 credentials、不 fetch、不占并发/预算/超时）；停用账号永远 `{id,label,active:false,disabled:true,available:false}`、无配额与 `failure` 字段；全停用时仍返回来源、全部条目停用、无 active、无顶层配额字段、不置 `source.available=false`、不回退旧单凭据链；账号级失败与停用均不计 `failedCount`、不触发 partial；App 所有徽标/触发区/语义/正文先判 `disabled`（显示「已停用 / Disabled」+ 固定中性说明，停用账号可选但非按钮禁用，无 active 时不生成点名只读提示）。
+- **账号级失败隔离**：账号级失败（含活动账号失败但来源仍可枚举、其它账号占位、全部账号失败）不隐藏来源、不计入 `failedCount`、不触发 App 来源级 `partial` 横幅，来源顶层配额字段可省略（仅活动账号成功时填充）；`accounts[]` 全量列出。整个来源不可枚举/读取失败（如设置不可读、账号配置非法等非账号级异常）仍按来源级失败处理：计入 `failedCount`/`failures`、不返回 source、不缓存。旧插件无 `accounts[]` 或无 `captured.accounts()` 时沿用现有来源级语义，不虚构 `accounts`。
+- Codex 通过 `dsh-codex-connect` 的 `OpenAICodexCredentialStore`、`openAICodexAuthStatus`、`captured.accounts()` 与 `readOpenAICodexRateLimits` 读取：适配层预留多账号列表，**仅活动账号有额度**；非活动账号返回 `available:false, failure:"unsupported-multi-account"`（可选中但 UI 显示中性解释），不调用 `activate`。若 Codex 配置启用代理，额度请求复用其 `OpenAICodexProxyManager`，代理不可用时不直连；不读取/复制 OAuth 文件，不返回 token。**宿主级代理配置错误**（读不到宿主设置 / 未提供代理管理器 / 已启用但未配置地址）保持来源级失败语义与原有具体 `failedReason` 文案（计入 `failedCount`、不缓存、不返回 source/accounts），不降级为账号级；额度请求期间的活动账号失败（reauth/超时/HTTP/网络）映射为账号级 `needs-relogin`/`timeout`/`provider-unavailable` 并保留来源。旧插件/无合法 `accountKey` 的 `accounts()` 走 legacy 分支时保留顶层 `account` 标签（`displayName`/脱敏 `maskedEmail`）；插件缺失/未登录/无账号/旧版无 `accounts()` 时保持原来源级语义。
+- **Codex 范围限制（GitHub #113）**：当前 `dsh-codex-connect` 公开接口仅暴露活动账号额度，非活动账号只列出账号占位（`available:false, failure:"unsupported-multi-account"`），不查询其真实额度、不切换宿主活动账号；因此 **GitHub #113 的 Codex 非活动账号真实额度子项尚未完成**，待上游提供只读枚举/按账号额度接口后补齐（不得以 Placeholder 冒充额度）。
+- OpenCode Go 多账号对齐 dsh-opencode-go **0.7.3** 的 `accountsOf` / `previewRefOf` 契约（0.7.3 起不再合成 legacy 活跃账号、保留设置顺序、不移动）：读取设置行 `opencode-go`（profile 插件条目 id / `dsh-opencode-go` 插件设置命名空间，宿主 `settings.describe()` 以其为 `ns`；该行不存在时兼容回退旧迁移 id `llm-opencode-go`，两行并存时以 `opencode-go` 为准且不合并；设置读取本身失败仍按来源级失败）的 `accounts: [{id,name,apiKeyEnv,plan...}]`：`accountsOf = accounts ?? []`，`accounts` 非空时保留设置顺序、不移动、不合成（恰好 20 项且顶层 ref 未命中仍合法）；宽容旧 `plan`/`participateInSubagentPool` 及其它无关旧字段（忽略不透传）；接受合法历史 `legacy:<自身ref>` 条目（仅该条目容许空 `name`，响应 `id` 沿用稳定哈希 `legacy-<32hex>`），普通/新账号不要求 legacy 前缀且非空 `name` 必填。严格拒绝仍保留并来源级失败（`provider-unavailable` 稳定文案，不查凭据/不 fetch、不泄露原文）：设置/元素非对象、`accounts` 非数组、>20、重复 id/ref、非法 `apiKeyEnv`/ref（沿用现有正则与保留名限制）、非法 id（空/空白/控制字符/>128）、`name` 非字符串/>80/空白（合法历史 legacy 除外）、`enabled` 存在但非 boolean、顶层 ref 非空非法。活动账号按 `previewRefOf`（见 `active` 字段）：命中非首项保持原顺序；`apiKeyEnv` 未命中回退 `accounts[0]`；命中的是停用账号时回退首个启用账号；`E` 为空无 active。每个启用账号按自身 `apiKeyEnv` 独立解析宿主机凭据（credentials service，环境变量兜底；未上手机），并发 ≤4 请求固定官方 `GET https://opencode.ai/zen/go/v1/usage`，单账号超时 15 秒、整体预算 60 秒（到预算未完成账号按账号级 `timeout` 收口）；缺凭据 → `missing-credential`、超时/预算到期 → `timeout`、其它失败 → `provider-unavailable`；`percent` 转为 `remainingPercent = 100 - percent`，`rate-limited` 保留并标 `limited: true`；绝不接受可配置 baseURL。顶层配额仅复制 active 账号成功结果的 `windows`（不合计）；active 失败/不存在/停用时省略。`accounts` 缺失/null/空数组或旧宿主才退化原单凭据路径：先尊重设置行 `apiKeyEnv`（省略默认 `OPENCODE_API_KEY`），再回退旧 `llm-pi-ai` `opencode-go.apiKeyEnv` / `llm-pi-ai/opencode-go` API-key record / `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` 链，保持原有来源级失败语义。安全：普通 id/label 也不回显 ref、完整邮箱、token 或路径；危险 id 稳定不透明化为 `account-<32hex>`，危险 label 用 `Account N`；所有 ref（含未命中顶层）不外泄；保留邮箱脱敏（`ah••@qq.com`）。
+- **超时预算与旧客户端兼容**：OpenCode Go 多账号查询单账号超时 15 秒、并发 ≤4、整体预算 60 秒（`OPENCODE_MULTI_ACCOUNT_BUDGET_MS`）；App `accountUsage` 默认客户端超时 90 秒（`Api.accountUsage`），大于服务端预算以避免客户端先超时。已知旧 App 降级形态：新后端在活动账号失败时仍保留 source 且 `failedCount=0`，但省略顶层配额字段；旧 App 忽略 `accounts[]` 会显示空配额卡片（无失败提示、不崩溃），账号级失败提示仅新 App 展示（不要求改旧 App）。`disabled`/`available:false` 对不认识该字段的旧版 App 可能显示为普通不可用账号；全停用时旧客户端同样显示空配额卡（不伪造 `failure`、不要求改旧 App）。实现对齐 `dsh-opencode-go` 0.7.3（多账号契约）与 `dsh-codex-connect` 0.2.0-alpha.21 的公开 API；能力按公开 API 是否存在探测，不依赖版本号硬编码。
+- `failedCount` 只统计“已配置但本次查询失败”的**来源级**失败；未配置来源、账号级失败与停用账号不算失败。`failedCount > 0` 时 App 显示汇总提示，不显示失败来源细节。
+- 查询快照在电脑进程内缓存 60 秒并共享并发请求；手动 `refresh=1` 的连点在 2 秒内复用快照、超过 2 秒重新读取设置并**仅查询启用账号**（停用账号永不查询、不占凭据/预算）；旧缓存到期前可能展示上次结果，`refresh=1` 才重读设置；**账号级失败/停用快照（`failedCount === 0`）仍缓存 60 秒**，来源级失败（`failedCount > 0`）不缓存并清掉旧快照；整份快照查询完成后原子替换。不写手机或电脑持久化文件。配额窗口不相加，有限 Credits 和个人消费上限分别展示。
+- 安全：响应与日志不包含 token、密钥、凭据 ref、`apiKeyEnv` 原文、完整邮箱、原始异常/HTTP 原文或本机路径；普通 id/label 也不得回显 ref、完整邮箱、token 或路径（危险 id 稳定不透明化、危险 label 用 `Account N` 序号兜底）；账号标签使用插件/设置提供的安全投影。
 - HTTP 错误只返回通用 `502 account-usage-failed`（单来源失败不会使整体请求失败）。
 
 **桌面宠物面板消费语义（v3.2）**：原生桌面宠物面板把本端点当作「展开时按需读取」的快照——每次展开面板最多触发一次查询（客户端 2 分钟节流，不并入面板打开期间的 5 秒轮询，也不做后台周期轮询）；成功快照在进程内保留，失败时沿用旧值并标注相对时间；投影不可用（旧插件 404 / 未配置 / 全部失败）时，面板整体降级为原有的单行 DeepSeek 余额。面板按「一个来源一行」渲染：金额来源保留文字（CNY 优先），配额来源只显示主 bucket 窗口的细条与颜色、不出百分比数字，每个进度条上方居中显示窗口短标签（5h / 每周 / 每月，与详情页窗口语义一致）；附加 bucket（服务端命名的 `名称 · 5h`）与账户身份不出现 overlay 面板，详情页仍是完整信息入口（`displayName`/`maskedEmail`、Credits、个人消费上限、重置时间）。
@@ -823,6 +873,7 @@
 | GET | `/m/api/git/preview` | 单文件文本差异预览（有界） |
 | GET | `/m/api/git/files` | HEAD 已跟踪文件列表（v1.1.0 新增） |
 | GET | `/m/api/git/file-history` | 单文件提交历史（v1.1.0 新增） |
+| GET/HEAD | `/m/api/git/tags` | 仓库 tag 列表（只读，含 annotated 元数据；最多 5000 条） |
 
 #### 6.19.1 GET /m/api/git/capabilities
 
@@ -837,7 +888,8 @@
     "provider": "bundled",
     "features": {
       "repository": true, "branches": true, "graph": true, "commit": true,
-      "worktree": true, "preview": true, "refsDetail": true, "fileHistory": true
+      "worktree": true, "preview": true, "refsDetail": true, "fileHistory": true,
+      "tags": true
     }
   }
 }
@@ -855,6 +907,12 @@ v1.1.0 新增两个**相互独立**的能力位：
 
 - `refsDetail`：graph/commit 返回结构化 `refsDetail` / `tagsDetail`。宿主总是可以给出名称级结构（旧 provider 的原始 refs 字符串会被解析兜底），因此新宿主恒为 `true`。
 - `fileHistory`：`/git/files` 与 `/git/file-history` 可用。**只看当前生效的 provider**：external provider 必须自己实现 `files()` / `fileHistory()`；bundled provider 还要求其 Git subprocess 与工作区注册表可用。外部 provider 缺少新方法时该位为 `false`，宿主**不会**用 bundled 数据补齐 external 的 graph/commit 视图（两个端点返回 `503 provider-incompatible`）。
+
+独立能力位 `tags`（tag 列表）：
+
+- **判据是「当前生效 provider 是否实现 `refs()`」**，而不是版本号或仓库内容：`tags: true` 时 `/git/tags` 可用；`tags: false` 时 App 隐藏「标签」子 Tab，而不是首次打开时撞 `503 provider-incompatible`。
+- 该位与 `refsDetail` **相互独立**：`refsDetail` 可以由旧 provider 的 decoration 字符串兜底（恒 `true`），但 `/git/tags` 需要完整的 `refs()` 记录（含 annotated/tagger/非 commit 目标），无法用 decoration 合成。
+- 旧宿主缺少该字段时 App 按「不知道」处理（可尝试请求并按 503/404 降级），不得按 `contractVersion` 推断。
 
 #### 6.19.2 结构化引用：`refsDetail` / `tagsDetail`（graph 与 commit 共用）
 
@@ -894,11 +952,88 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 - **目标不是 commit 的 tag 不会出现在 graph/commit 的 `tagsDetail`**：它们不指向任何提交行，无法挂在某个提交上；provider 契约仍通过 `refs()` 暴露这些 tag（`hint: "non-commit-target"`）。`nested-tag` 因为最终解引用到提交而出现在对应提交的 `tagsDetail`；graph 行按名称级规则省略该 `hint`。
 - **失败降级**：annotated tag 元数据读不到时静默降级为「名字 + `annotated`」，不影响列表展示，不产生错误。
 
+#### 6.19.2b GET|HEAD /m/api/git/tags（只读 tag 列表）
+
+- **作用域与只读**：`sessionId` + `repositoryId`（与其它 Git 端点同一套绑定校验，跨会话/跨仓库 → `403 repository-not-authorized`）。实现只调用一次 `provider.refs()` 读取引用记录，**不** checkout、不改引用、不写仓库。
+- **方法与参数**：仅 `GET`/`HEAD`（其它方法 `405 method-not-allowed`）；`sessionId` 缺失 → `400 bad-request`（`sessionId is required`），`repositoryId` 缺失 → `400 bad-request`（`repositoryId is required`）。
+
+响应 200：
+
+```json
+{
+  "ok": true,
+  "repositoryId": "repo_…",
+  "tags": [
+    { "name": "refs/tags/v1.0.0", "shortName": "v1.0.0", "refOid": "…", "targetOid": "…",
+      "annotated": true, "peeled": true, "tagger": "Alice", "date": 1700000000, "subject": "Release v1.0.0" },
+    { "name": "refs/tags/nightly", "shortName": "nightly", "refOid": "…", "targetOid": "…",
+      "annotated": false, "peeled": false },
+    { "name": "refs/tags/blob-tag", "shortName": "blob-tag", "refOid": "…", "targetOid": null,
+      "annotated": false, "peeled": false, "hint": "non-commit-target" }
+  ],
+  "truncated": false
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `tags[].name` / `shortName` | string | 完整 ref 名（`refs/tags/*`）/ 去掉前缀的短名 |
+| `tags[].refOid` | string | 引用**直接指向**的对象 OID；annotated tag 为 tag 对象 OID，轻量 tag 为目标对象 OID |
+| `tags[].targetOid` | string \| null | **peel 后**的提交 OID；轻量 tag 满足 `targetOid == refOid`；目标不是 commit（blob/tree/不可 peel）时为 `null` |
+| `tags[].annotated` | bool | 是否为 annotated tag |
+| `tags[].peeled` | bool | 是否成功 peel 到提交（等价 `annotated && targetOid != null`）；轻量 tag 恒为 `false` |
+| `tags[].tagger` / `date` / `subject` | string? / number? / string? | 仅 annotated tag 提供：tagger 姓名（不含邮箱）、Unix 秒、tag subject |
+| `tags[].hint` | string? | 目标不是 commit 时为 `non-commit-target`（App 不提供「在图里定位」入口）；tag→tag→commit 的 `nested-tag` 只出现在 graph/commit 的 `tagsDetail`（见 §6.19.2） |
+
+- **上限与排序**：单次最多返回 **5000** 条；第 5001 条起丢弃并置 `truncated: true`（不静默截断、不失败）。返回按 `name` 升序。
+- **过滤**：`kind !== "tag"`、名字不在 `refs/tags/` 下、`shortName` 为空或含 NUL、`refOid` 不是合法 OID 的记录直接跳过（不报错）。
+- **非 commit 目标**：保留该 tag（名字仍可展示），`targetOid: null` + `hint: "non-commit-target"`；这类 tag 不会出现在任何提交行的 `tagsDetail` 里（§6.19.2），因此 App 只允许「复制名称」，不提供定位。
+- **点击定位**：复用 `POST /m/api/git/graph` 的 `all=true&focus=<targetOid>`（§6.26）；tag 本身不作为 tip/分支线，也不进入选择集。
+
+**能力位与错误**：
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | 缺 `sessionId` / `repositoryId` |
+| 401 | `auth-required` | 未鉴权（§1；实现只返回 `auth-required`，detail 为「访问口令未通过验证」） |
+| 403 | `repository-not-authorized` / `workspace-not-allowed` | `repositoryId` 与会话不匹配，或 cwd 不在已注册工作区 |
+| 404 | `session-not-found` / `not-git-repository` | 会话不存在 / cwd 不是 Git 仓库 |
+| 405 | `method-not-allowed` | 非 GET/HEAD |
+| 413 | `git-output-too-large` | `for-each-ref` 输出超过宿主 subprocess 上限（8 MiB，fail-closed，不返回半份列表） |
+| 503 | `provider-incompatible` | 当前生效 provider 未实现 `refs()`（同时 `features.tags=false`） |
+| 503 | `git-provider-unavailable` | provider 不可用或抛出宿主未知错误码 |
+| 504 | `graph-timeout` | refs 读取超过 20 s 截止时间 |
+
+> 旧宿主：`features.tags=false` 时 App 隐藏标签子 Tab；旧 App 忽略该字段与本节端点。
+
+> 验证：`test/upstream-git-tags-stale-tracking.test.js`（鉴权/405/400/403、轻量+annotated 目标、capability 位随 `refs()` 存在性、4999/5000/5001 截断、非 tag 行跳过、非 commit 目标 hint）。
+
 #### 6.19.3 GET /m/api/git/repository、GET /m/api/git/branches
 
 `repository` 响应：`{ ok, repositoryId, name, headOid?, currentBranch?, detached, empty }`。`headOid` 在空仓库省略；`currentBranch` 为 `refs/heads/*` 全名。
 
 `branches` 响应：`{ ok, repositoryId, branches: [{ name, displayName, oid, kind, current, tracking, ahead, behind }] }`，`kind` 为 `local` / `remote`，`name` 为完整 ref 名。
+
+**上游（tracking）降级语义：一条分支的坏上游不得拖垮整张列表**
+
+| 情形 | 判定 | 结果 |
+|---|---|---|
+| 分支没有上游，或 Git 无法把配置映射成 ref（窄 refspec、未知 remote、remote 缺 fetch refspec） | `%(upstream)` 与 `%(upstream:short)` 都为空 | **该行** `tracking: null`、`ahead: 0`、`behind: 0`；列表**继续成功**（显示级缺失 ≠ 列表失败） |
+| 上游不是完整 ref（自定义 refspec 产生 `ghost/main`、`MYUP`） | `%(upstream)` 不以 `refs/` 开头 | 用 **`%(upstream)` 原始串**（如 `ghost/main`、`MYUP`，不是显示别名）作为 `rev-list --left-right --count` 的操作数：成功 → 展示别名 `refs/remotes/<%(upstream:short)>` + 真实计数；失败 → **该行**降级为 `null/0/0`（这**不是**「真 stale」的证据，且不得因此让列表失败）。注意 Git DWIM 可能把这个裸名解析到同名的其它 ref |
+| 完整 ref，但引用已被删除（真 stale upstream） | `git show-ref --verify --quiet <upstream>` 退出码 **1** | 保留该分支，`tracking: null`、`ahead: 0`、`behind: 0` |
+| 完整 ref 存在，但不能 peel 到提交（上游是 blob/tree，或对象损坏） | `git rev-parse --verify <upstream>^{commit}` 非 0 | **`400 git-command-failed`（fail-closed，整表失败）** |
+| `show-ref --verify` 退出码不是 0/1（如 128：refs/对象损坏、仓库不可读） | —— | **`400 git-command-failed`（fail-closed）** |
+| 探测存在后、`rev-list` 之前引用消失，或计数不是两个非负安全整数 | 竞态 / 越界输出 | **完整 `refs/` 路径**：`400 git-command-failed`（fail-closed，绝不静默 0/0）；**非 `refs/` 的 fork 兼容降级路径**：该错误被捕获，**该行**降级为 `null/0/0`（不整表失败） |
+| `for-each-ref` 记录本身非法（字段数不对、缺 record 终止符/多出 LF、非法 ref 名或 OID） | 在**任何** Git 探测之前校验 | **`400 git-command-failed`（fail-closed；仅内置 bundled provider，外部 provider 返回的行由服务层过滤）** |
+
+补充约定：
+
+- `ahead` / `behind` 来自 `rev-list --left-right --count <branch>...<upstream>`，均为非负整数；服务层再次夹到 `>= 0`。
+- `tracking` 是**显示用别名**：形如 `refs/remotes/<Git 自己的 %(upstream:short)>`，可能并不存在同名 ref（自定义 refspec）。**除上面「非 `refs/` 的 fork 兼容降级」路径外**，宿主的 Git 操作都用**完整 ref**；该降级路径用的是 Git 自己的 `%(upstream)` 原始串（同样不是显示别名）。显示别名绝不回喂给 Git，也不靠字符串裁剪重建。服务层还会校验它必须是 `refs/remotes/*` 且通过 ref 名白名单，否则置 `null`。
+- 列表不返回 `HEAD` 与 `refs/remotes/*/HEAD`。非法行的处理分两层：**内置 bundled provider** 在任何 Git 探测之前校验 `for-each-ref` 分帧、ref 名与 OID，非法即 `400 git-command-failed`（整表失败）；**外部 provider** 返回的行由服务层过滤（`name`/`oid` 非法的行丢弃，不失败），`tracking` 必须是 `refs/remotes/*` 且通过 ref 名校验，否则置 `null`。
+- 错误码沿用 §6.19.9：`400 bad-request`（缺参）、`403 repository-not-authorized` / `workspace-not-allowed`、`404 session-not-found` / `not-git-repository`、`405 method-not-allowed`、`503 provider-incompatible`（provider 未实现 `branches()`）。
+
+> 验证：`test/upstream-git-tags-stale-tracking.test.js`（stale 上游只降级该行、非 refs 上游保留 fork 别名/计数、无上游与仅 merge 配置保持未跟踪、损坏对象与 blob 上游 fail-closed、分帧/ref 名非法在探测前失败、别名绝不作为 Git 操作数）。
 
 #### 6.19.4 GET /m/api/git/graph
 
@@ -983,16 +1118,18 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 | HTTP | error 值 | 场景 |
 |---|---|---|
 | 400 | `bad-request` | 缺 `sessionId` / `repositoryId` / `path`，`tips` 不是 JSON |
+| 400 | `git-command-failed` | Git 命令失败或输出格式非法（分帧/ref 名/OID 校验不通过）、上游引用损坏或无法 peel 到提交、分支计数非法/竞态 —— fail-closed，不返回半份数据 |
 | 400 | `invalid-oid` / `invalid-files-cursor` / `invalid-history-cursor` | 非法 OID / 文件分页游标 / 历史分页游标 |
 | 400 | `path-invalid` | `/git/file-history` 传入目录路径 |
 | 400 | `preview-invalid` | 预览参数非法 |
 | 400 | `graph-tip-invalid` / `graph-too-many-tips` | 非法 tip / 超过 5 个 tip |
-| 401 | `auth-required` / `bad-token` | 未鉴权（同 §1） |
+| 401 | `auth-required` | 未鉴权（同 §1；实现只返回 `auth-required`，不产生 `bad-token`） |
 | 403 | `repository-not-authorized` / `workspace-not-allowed` | 会话/仓库不匹配或路径不在已注册工作区 |
 | 404 | `session-not-found` / `not-git-repository` / `preview-file-not-found` | 会话不存在 / cwd 不是仓库 / 提交中无该文件 |
 | 409 | `graph-stale` / `graph-tip-invalid` | 快照或 tip 已变化 |
 | 413 | `git-output-too-large` | Git 输出超过宿主上限（graph/commit/preview 的输出、`/git/files` 的 HEAD 路径总表，均为 8 MiB 级） |
 | 503 | `git-provider-unavailable` / `provider-incompatible` | provider 不可用 / 旧 provider 不支持所需方法 |
+| 504 | `graph-timeout` | graph 或 `refs()` 读取超过宿主截止时间（25 s / 20 s） |
 
 #### 6.19.10 兼容与降级
 
@@ -2013,7 +2150,7 @@ retry-after: 5
 { "teamMode": { "supported": true, "readable": true, "writable": true } }
 ```
 
-- `readable` = 宿主注册了 `agentTeam` 会话投影（`sessionProjections.registrations.has("agentTeam")`）；
+- `readable` = 宿主注册了 `agentTeam` 会话投影（**活动的投影注册**）。0.2.x 读公开的 `sessionProjections.registrations.has(key)`；0.3.0 起改为私有 `viewCells`（条目 `{def,cells,refs}`，只认数值正计数），插件按形状探测、不按版本门禁；字段级细节与降级规则见[兼容性说明 §2.1](09-compatibility.md)；
 - `writable` = 宿主存在 `ctx.agentTeams.setEnabled`；
 - `supported = readable && writable`。**只有一边时 `supported=false`**：只有投影读不到就点不动，只有服务读不到当前值，都会让 App 渲染假开关。
 - 旧插件不下发该键 → 新 App 一律隐藏入口（不按插件版本号推断）。
@@ -2058,3 +2195,313 @@ retry-after: 5
 - 会话级模型/强度菜单在 App 里是**当前会话**的即时生效路径（新建草稿走 `NewSessionModelDraft`），团队开关同样即时生效，不进入新建草稿。
 
 > 验证：`test/team-mode.test.mjs`（能力位三态、投影归一、事件折叠与任务去重、活/休眠读、活/休眠写、422/400/409 与内核错误码透传）；文档 ↔ 实现由 `npm run check` 的契约门禁核对。
+
+### 6.30 GET|HEAD /m/api/skills（技能目录，只读）
+
+> 只读端点：把内核 `skills` 服务（或预设作用域的 skills 注册表）的 `list({cwd, scope})` 结果薄透出给 App，供斜杠菜单的「技能」分组使用。插件只做过滤与字段裁剪，**不**读技能正文、不读技能目录、不下发文件系统路径。
+
+**路由与方法**：`GET` / `HEAD`（HEAD 与 GET 同路由，响应体按 HEAD 语义省略）；其它方法 → `405 method-not-allowed`。
+
+**鉴权**：同 §1（统一 token 闸门）。
+
+**查询参数**
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `sessionId` | string | 是 | 目标会话；缺失 → `400 bad-request`（detail `sessionId-required`） |
+
+**响应 200（可用态）**
+
+```json
+{
+  "ok": true,
+  "skills": [
+    { "name": "grill-me", "description": "ask questions", "whenToUse": "before planning", "modelInvocable": true },
+    { "name": "review", "description": "review a diff", "modelInvocable": false }
+  ]
+}
+```
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `skills[].name` | string | 技能名（斜杠菜单里显示为 `/name`） |
+| `skills[].description` | string | 技能描述；缺失时为空串（字段恒在） |
+| `skills[].whenToUse` | string? | 适用场景提示；源数据为空时**整字段省略**（不是空串） |
+| `skills[].modelInvocable` | bool | 是否允许模型自行调用（渲染提示用） |
+
+- **只返回用户可调用的技能**：仅保留 `invocation.userInvocable === true` 的技能；模型专用技能不入列表。
+- **响应只含这四个字段**：技能的 `path`、正文、资源清单一律不下发（也不进日志）。App 不得假设存在 `path`/`cwdSource`/`reason` 等诊断字段——本端点刻意保持 fork 的响应形状，不新增诊断字段。
+- 顺序沿用宿主 `list()` 的返回顺序（插件不重排）。
+
+**目录作用域（cwd / scope 的解析顺序）**
+
+1. **cwd**：`agent.session.header.cwd` → `sessions.get(sessionId).header.cwd` → `process.cwd()`。
+   - 前两者取的是**不可变的会话 header**（不是可变的实时投影），同一会话每次调用都得到同一目录。
+   - `process.cwd()` 是旧宿主的兼容回退，**不**证明该目录等于会话项目目录；此时返回的技能可能来自宿主进程工作目录的技能集合。
+2. **注册表**：先尝试 `agentPresets.serviceFor(agent, "skills")`（预设作用域）；解析不到或抛错才回退全局 `skills` 服务。
+3. **scope**：`list({ cwd, scope: agent })` —— 传入目标会话自己的 agent，不传别的会话的实例。
+
+**会话解析**：优先取 live agent（`agents.get(sessionId)`）；取不到时按 `/commands` 的同一路径尝试恢复休眠会话（`resumeDormantAgent`）；仍然没有 → `404 session-not-found`（技能目录缺失本身不会走到这里）。
+
+**降级（一律 HTTP 200，不 5xx、不阻塞命令菜单）**
+
+| 场景 | 响应 |
+|---|---|
+| 宿主没有 `skills` 服务，或注册表没有 `list()` | `{"ok":true,"skills":[],"unavailable":true}` |
+| `list()` 抛错 / 返回后处理异常 | 同上；日志只写固定串 `mobile-remote: skills list unavailable`（**不带**错误原文，避免泄漏工作目录与技能路径） |
+| 预设作用域解析器抛错 | 静默回退全局 `skills` 服务（仍有技能就正常返回，不标 `unavailable`） |
+
+- `unavailable: true` 只表示「这次拿不到目录」，**不是**会话或端点不存在；App 应把「技能」分组暂时隐藏/置空，并对该会话做短 TTL 缓存后重试。
+- 正常响应不出现 `unavailable` 字段（或为 `false`）。
+
+**HTTP 错误码**
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | 缺 `sessionId` |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
+| 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
+| 404 | `session-not-found` | 会话不存在（live 与休眠恢复都取不到） |
+| 405 | `method-not-allowed` | 非 GET/HEAD |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，不产生 `bad-token`。
+
+**旧宿主**：没有该端点时返回 `404 not-found`；App 把该次请求当作可重试失败（技能分组不显示），命令菜单不受影响。旧宿主即使有会话但没有 `agentPresets` 服务，也会正常返回进程级技能目录（纯增量）。
+
+> 验证：`test/upstream-skills-endpoint.test.mjs`（只返回 user-invocable、四字段白名单、cwd 取自会话 header、缺失/抛错服务的 `unavailable` 降级且不泄漏错误文本、预设作用域优先与解析器抛错回退、休眠会话恢复、未知会话 404、缺参 400、POST 405、HEAD 放行、旧宿主无 `agentPresets` 仍可用）。
+
+---
+
+### 6.31 GET|HEAD /m/api/context-stats（会话上下文统计，只读）
+
+> 只读端点：把宿主 `sessionProjections` 的四个**语义不同**的投影薄透出给 App。插件只读 `wire.view` 快照并稳定字段形状，**不**把 breakdown 相加成占用、**不**返回 prompt / 对话正文 / 工具定义，不写任何会话状态、不新增事件类型（ADR 0038）。
+
+**路由与方法**：`GET` / `HEAD`（`HEAD` 与 GET 同路由，响应体按 HEAD 语义省略）；其它方法 → `405 method-not-allowed`。
+
+**鉴权**：同 §1（除 `/m/api/qr-config` 外统一 token 闸门：`X-Mobile-Token` 或 `dsh_mobile_token` Cookie）。
+
+**查询参数**
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `sessionId` | string | 是 | 目标会话；缺失 → `400 bad-request`（detail `missing sessionId`） |
+
+**响应 200**
+
+```json
+{
+  "ok": true,
+  "sessionId": "session-abc",
+  "pressure": { "pressureTokens": 1000, "projectedTokens": 1200, "contextWindow": 8000, "percent": 15 },
+  "breakdown": { "systemTokens": 400, "toolsTokens": 600, "messageTokens": 800, "estimated": true },
+  "tokenUsage": { "uncachedInput": 100, "output": 50, "cacheRead": 300, "cacheWrite": 100, "cacheHitRate": 0.6 },
+  "timing": { "turns": 2, "steps": 4, "llmMs": 1000, "toolMs": 500, "ttftMs": 400, "decodeMs": 2000, "avgTtftMs": 200, "tps": 50 },
+  "sources": { "pressure": "provider", "breakdown": "heuristic", "tokenUsage": "provider", "timing": "session-stats" },
+  "asOfSeq": 42
+}
+```
+
+块级语义（每个字段只在**该块读取成功、且值是可展示的有限非负数**时出现；否则省略该字段或整块，绝不用 `0` 冒充）：
+
+| 块 | 字段 | 语义 |
+|---|---|---|
+| `pressure` | `pressureTokens` | 最近一次请求的 prompt 侧 token（provider 口径；不是会话累计） |
+| | `projectedTokens` | 会话投影占用（wire 值；与 `pressureTokens` 可能来自不同时刻，切换模型时短暂错配是已知边界） |
+| | `contextWindow` | 模型上下文窗口；仅 `>= 1` 时给出（`0`/负数/缺失视为未知） |
+| | `percent` | 占用锚点 `projectedTokens ?? pressureTokens`，仅当窗口有效、锚点存在且 `> 0` 时计算：`round(锚点 / 窗口 * 100)` 并夹在 `0..100`。**占用为 0 视为未知，不给 `percent`**（不回退成「0%」，也不退化成 100%） |
+| `breakdown` | `systemTokens` / `toolsTokens` / `messageTokens` / `estimated` | 三项是**相互独立的启发式估算**，不保证相加等于 `pressure`，不得归一化成占用；`estimated` 恒为 `true` |
+| `tokenUsage` | `uncachedInput` / `output` / `cacheRead` / `cacheWrite` | 本会话**累计** provider 桶（不是当前占用，不能当作圆环读数） |
+| | `cacheHitRate` | `cacheRead / (uncachedInput + cacheRead + cacheWrite)`；分母为 `0` 时**省略**该字段（不伪造 `0` 命中率） |
+| `timing` | `turns` / `steps` / `llmMs` / `toolMs` / `ttftMs` / `decodeMs` | 整份会话累计（不是每轮） |
+| | `avgTtftMs` | `ttftMs / ttftSteps`，仅 `ttftSteps > 0` |
+| | `tps` | `decodeTokens / (decodeMs / 1000)`，仅 `decodeMs > 0` |
+
+**降级与 cut 标注**
+
+- **按块独立读取与容错**：每块单独读一次 `sessionProjections.snapshot(session, [key])` 并各自 `try/catch`；某个 unit 的 `viewSchema` 抛错只省略该块，**不连坐**健康的 pressure/tokenUsage/timing。
+- `sources` 只列出**实际返回**的块（`pressure`→`provider`、`breakdown`→`heuristic`、`tokenUsage`→`provider`、`timing`→`session-stats`）；四块都缺失时整个 `sources` 省略。
+- `asOfSeq` 只在**四块都读取成功且 cut 相同**时给出；任一块失败或 cut 不一致时省略 `asOfSeq`，改用 `asOfSeqByBlock` 按块如实标注（如 `{"pressure":5,"tokenUsage":7}`），**不伪造统一的原子 cut**。
+- 四块都缺失（宿主没有 `sessionProjections`、或该会话尚无投影）→ `200 {"ok":true,"sessionId":…}`，只回 `ok`/`sessionId`，不返回 0 值冒充。
+- **只读 wire view**：实现读的是客户端可见投影（`snapshot().values`），**不**读 raw `tokenUsage` / `contextBreakdown` / `contextPressure`——raw 形状不同（`{totals,last}` / `{breakdown,…}`）且 raw `contextPressure` 没有 `projectedTokens`，回退会与 PC 端圆环口径不一致。
+
+**HTTP 错误码**
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | 缺 `sessionId` |
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
+| 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
+| 404 | `session-not-found` | 会话不存在；宿主 `sessions` 服务不可用时同样返回该码（不单独区分 503） |
+| 405 | `method-not-allowed` | 非 GET/HEAD |
+| 429 | `rate-limited` | 口令失败次数超限（仅 authToken 启用时；响应带 `Retry-After` 头，见 §4） |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，不产生 `bad-token`。
+
+**只读语义**：不写会话、不写设置、不落盘、不改变事件流与轮次边界；响应只含计数与统计，不含 prompt / 正文 / 工具定义 / 文件路径。
+
+**旧宿主**：没有该端点（`404 not-found`）时，App 回退既有 `GET /m/api/usage` 的 `pressureTokens` + `contextWindow`，breakdown / timing 明确降级；**绝不**把会话累计 input/cache 之和当作占用（累计量会反复超过窗口，把圆环恒定显示成 100%）。
+
+> 验证：`test/context-stats-routes.test.mjs`（四块形状与 percent/缓存命中率/TTFT/TPS/来源/asOfSeq、缺块省略不返回 0、单块 viewSchema 抛错不连坐、cut 不一致改用 `asOfSeqByBlock`、0 占用与 0 billed 的省略语义、只读 wire view、404/400/405）、`dsh-mobile-app/test/issue158_context_stats_test.dart`（App 侧三 Tab、旧宿主回退与切会话隔离）。
+
+### 6.32 GET|HEAD /m/api/host-settings（电脑端设置只读投影）
+
+> 只读端点：把宿主 settings 的**固定白名单**项投影成 App 可渲染的只读列表。白名单只在宿主侧冻结（App 不保存副本、不拼路径、不猜 schema）；**响应里没有的项在 UI 上就是不可见**。本端点**永不写设置**（`writable` 恒为 `false`），不写日志、不回显原始值 / 路径 / 凭据。
+
+**路由与方法**：`GET` / `HEAD`；其它方法 → `405 method-not-allowed`。
+`HEAD` 返回 `200` + `cache-control: no-store`、**空响应体**（供 App 探测端点是否存在，不拉整页）。
+
+**鉴权**：同 §1（统一 token 闸门）。
+
+**响应 200（正常态）**
+
+```json
+{
+  "ok": true,
+  "supported": true,
+  "complete": true,
+  "reason": "",
+  "writable": false,
+  "whitelistVersion": 1,
+  "generatedAt": "2026-12-01T00:00:00.000Z",
+  "host": { "dshVersion": "0.2.2-rc.5", "pluginVersion": "3.3.1" },
+  "groups": [
+    { "id": "model-routing", "title": "模型与路由", "titleEn": "Model & routing" },
+    { "id": "permissions", "title": "权限与审批", "titleEn": "Permissions & approval" },
+    { "id": "session-agent", "title": "会话与代理", "titleEn": "Sessions & agents" }
+  ],
+  "namespaces": [
+    {
+      "ns": "agent-default-model",
+      "title": "默认模型",
+      "titleEn": "Default model",
+      "groupId": "model-routing",
+      "revision": 3,
+      "complete": true,
+      "reason": "",
+      "fields": [
+        {
+          "ns": "agent-default-model",
+          "groupId": "model-routing",
+          "title": "默认提供商",
+          "titleEn": "Default provider",
+          "keyPath": "provider",
+          "kind": "value",
+          "valueText": "deepseek",
+          "valueKind": "string",
+          "defaultText": null,
+          "baseText": null,
+          "hasDefault": false,
+          "source": "user",
+          "layers": { "user": true, "base": false, "schema": false }
+        }
+      ]
+    },
+    {
+      "ns": "web-search-deepseek",
+      "title": "联网搜索",
+      "titleEn": "Web search",
+      "groupId": "model-routing",
+      "revision": 2,
+      "complete": true,
+      "reason": "",
+      "fields": [
+        {
+          "ns": "web-search-deepseek",
+          "groupId": "model-routing",
+          "title": "API 密钥",
+          "titleEn": "API key",
+          "keyPath": "apiKey",
+          "kind": "secret",
+          "secretSet": true,
+          "source": "unknown",
+          "defaultText": null,
+          "baseText": null,
+          "layers": { "user": null, "base": null, "schema": false }
+        }
+      ]
+    }
+  ]
+}
+```
+
+**顶层字段**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ok` | boolean | 恒 `true`：降级也是 HTTP 200，用 `supported` / `complete` 区分，不是网络失败 |
+| `supported` | boolean | 宿主是否有能力做白名单投影；`false` 时 `namespaces` 为空数组，App 整页降级 |
+| `complete` | boolean | 是否所有白名单命名空间都投影成功；`false` 时页面级提示「部分设置不可用」 |
+| `reason` | string | 稳定原因码；`complete=true` 时为空串，否则是**首个**失败的稳定码（见下「降级原因码」） |
+| `writable` | boolean | **恒为 `false`**：本端点永不写设置（只读语义，不是「当前用户没有权限」） |
+| `whitelistVersion` | number | 白名单契约版本（字段语义变化时递增）；App 不据此推断字段是否存在 |
+| `generatedAt` | string | 响应生成时间（ISO 8601） |
+| `host` | object | `dshVersion` / `pluginVersion`：取不到时为空串（不猜） |
+| `groups[]` | array | 视觉分组 `{id,title,titleEn}`，只分组、不新增可展示 key |
+| `namespaces[]` | array | 白名单命名空间；**该宿主上不存在的命名空间整段省略**（不算错误） |
+
+**namespace 字段**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `ns` | string | 命名空间 id |
+| `title` / `titleEn` | string | 命名空间标题（宿主算好，App 不再猜 schema 标题） |
+| `groupId` | string | 所属 `groups[].id` |
+| `revision` | number \| null | 宿主设置的 revision；失败块为 `null` |
+| `complete` | boolean | 该命名空间是否投影成功；`false` 时 `fields` 为空数组 |
+| `reason` | string | 该命名空间的稳定失败原因码（成功为空串） |
+| `fields[]` | array | 白名单字段（见下） |
+
+**field 字段**
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `kind` | string | `value`（可展示值）或 `secret`（**只给「已设置/未设置」**） |
+| `ns` / `groupId` / `title` / `titleEn` | string | 归属与固定标题（宿主侧冻结） |
+| `keyPath` | string | 白名单路径的展示形式（`*` 展开后的具体键，如 `providers.deepseek.displayName`） |
+| `valueText` | string | 仅 `kind=value`：擦除后的展示文本 |
+| `valueKind` | string | 仅 `kind=value`：`string` / `number` / `boolean` |
+| `boolValue` / `numberValue` | boolean / number | 仅对应 `valueKind` 时附带（便于直接渲染，不必再解析 `valueText`） |
+| `secretSet` | boolean | 仅 `kind=secret`：该 secret 槽位是否已设置；**永不带值、长度或前缀** |
+| `defaultText` / `baseText` / `hasDefault` | string \| null / string \| null / boolean | schema 默认值与 base 层值（同样过擦除器）；`hasDefault` 等价于 `defaultText != null` |
+| `source` | string | `user` / `base` / `default` / `unknown`（宿主缺 base/user 层时只能是 `unknown`） |
+| `layers` | object | `{user, base, schema}`：各层是否存在有效值；宿主缺该层时对应项为 `null`（不是缺失，而是「不知道」） |
+
+**降级原因码（全部 HTTP 200，稳定码，客户端按码映射文案，不回显原文）**
+
+页面级（`supported=false`，`namespaces` 为空）：
+
+| `reason` | 场景 |
+|---|---|
+| `whitelist-empty` | 白名单为空（插件装配异常/裁剪构建） |
+| `settings-service-missing` | 宿主没有 `settings` 服务 |
+| `settings-describe-unavailable` | 旧宿主只有 `get(ns)`、没有 `describe()`：无法保证三层脱敏 → 整页降级（不退回「只给 value」的半吊子实现） |
+| `settings-reader-missing` | 严格读取器未装配 |
+| `settings-describe-threw` | `describe()` 抛错 |
+| `settings-describe-shape-invalid` | `describe()` 返回形状漂移（非数组 / Proxy / 稀疏异常数组 / 行结构不认识） |
+| `projection-failed` | 投影自身抛错（整页降级，绝不返回半份数据） |
+
+命名空间级（`namespaces[].complete=false`，`fields=[]`，`reason` 为首个失败码）：`duplicate-namespace-inconsistent`、`settings-descriptor-invalid`、`settings-descriptor-without-value`、`settings-unreadable`、`settings-has-no-read-method`、`namespace-invalid`、`schema-unparsable`、`schema-unprovable`、`schema-budget-exceeded`、`settings-value-invalid`、`redaction-failed`、`duplicate-secret-path-conflict`、`secret-slot-missing`、`field-overlaps-secret`、`too-many-fields`、`path-too-deep`、`wildcard-overflow`、`shape-mismatch`、`path-expand-failed`、`settings-reader-unavailable`、`settings-get-threw`、`settings-snapshot-changed`，以及值擦除器的 `value-with-absolute-path` / `value-with-url` / `value-with-credential` / `value-with-connection-string` / `value-with-unsafe-key` / `value-too-long` / `value-not-scalar`。
+
+项级（不影响其它项、不算失败）：`path-not-declared` —— 白名单路径未在 schema 中逐段声明时**只隐藏该项**（schema 说没有、值里却有，绝不展示）。
+
+**脱敏与 fail-closed 边界**
+
+- 三层（`value` / `base` / 默认值）**都**过擦除器；任一层命中绝对路径、URL（含内嵌 userinfo）、连接串、凭据形态、超长文本或非标量值 → 该命名空间整段 fail-closed（**绝不部分打码**，前缀也可能泄露）。
+- dict 键同样过擦除器；单命名空间上限 200 项、通配展开上限 50 项、schema 访问预算 10000 次节点/边 —— 超限即 fail-closed，不截断后照常展示。
+- secret 只以槽位出现（`kind:"secret"` + `secretSet`），不回传密文、长度或前缀；`headers` / `baseURL` / `cwd` 一类字段**整段不列**（不进白名单）。
+- 白名单当前为 3 组 / 7 个命名空间（`agent-default-model`、`llm-pi-ai`、`web-search-deepseek`、`permission`、`agent-preset-registry`、`subagent`、`agent-loop`）/ 14 个字段，`whitelistVersion=1`。白名单只增不减地随插件版本演进，App 不缓存副本。
+
+**HTTP 错误码**
+
+| HTTP | error 值 | 场景 |
+|---|---|---|
+| 401 | `auth-required` | 未提供凭证或口令不正确（实现不区分两者，detail 固定为「访问口令未通过验证」） |
+| 403 | `host-not-allowed` | Host 不在白名单（docs/04） |
+| 405 | `method-not-allowed` | 非 GET/HEAD（写操作没有入口，`writable` 恒 `false`） |
+| 429 | `rate-limited` | 口令失败次数超限（仅 authToken 启用时；响应带 `Retry-After` 头，见 §4） |
+
+> §4「错误码汇总」中的 `bad-token` 是既有文档口径；当前实现（`lib/index.js` 的 `authEnabled` 鉴权分支）只返回 `401 auth-required`，本端点不产生 `bad-token`。
+
+**旧宿主**：端点不存在时返回 `404 not-found`（旧插件不注册该路径；非 GET/HEAD 才是 `405`）。App 把 `404`/`405` 都映射为 `endpoint-missing`（「当前电脑端不支持只读设置查看」）并整页降级；端点存在但能力缺失时走上表的 `supported:false` + `reason`（同样整页降级，不伪造设置项、不补默认值）。
+
+> 验证：`test/host-settings.test.mjs`（白名单投影、三层脱敏、嵌套 secret、默认值旁路、凭据/路径/URL 负例、重复 ns 与重复 secret 冲突、异常 Proxy/accessor、稳定原因码、`writable:false`）、`dsh-mobile-app/test/issue106_host_settings_model_test.dart` 与 `issue106_host_settings_view_test.dart`（App 侧解析、降级文案与只读渲染）。

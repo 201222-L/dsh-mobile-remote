@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { apply } from '../lib/index.js';
+import { createFakeGateway } from './lib/fake-gateway.mjs';
 
 const config = {
   path: '/m', authToken: 'test-token-long-enough', cookieName: 'dsh_mobile_token', trustedHosts: [],
@@ -12,7 +13,6 @@ const config = {
 
 function harness({ next, lastUsed, defaultSelection, selectError, models, withoutSessionRegistry = false, sessionNotFound = false } = {}) {
   const routes = [];
-  const calls = [];
   const created = [];
   const session = { header: { cwd: process.cwd() }, snapshotEvents: () => [] };
   const agents = {
@@ -28,20 +28,23 @@ function harness({ next, lastUsed, defaultSelection, selectError, models, withou
   const entries = [
     { id: 'openai-codex', name: 'Codex', models: models ?? [{ id: 'gpt-6-luna', name: 'GPT', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' } }] },
   ];
-  const gateway = {
-    async invokeRpc(endpoint, payload) {
-      calls.push({ endpoint, args: payload.args });
-      if (endpoint === 'session/selectModel' && sessionNotFound) return { ok: false, error: { code: 'session/not-found', message: 'session not found' } };
-      if (endpoint === 'session/selectModel' && selectError) return { ok: false, error: { code: 'session/model-unavailable', message: 'invalid model or effort' } };
-      if (endpoint === 'session/modelCatalog') return { ok: true, value: { groups: entries, default: defaultSelection } };
-      return { ok: true, value: {} };
+  // 改用**白名单**假网关——未声明端点回 `gateway/invocation-unavailable`（0.2.3-alpha.4 网关语义）。
+  // 旧夹具对任何端点都回 `{ok:true}`，所以端点改名永远不会红；这里把两代模型目录端点都显式声明，
+  // 既覆盖探测回退，也保证端点/载荷漂移能被这条用例发现。
+  const { gateway, calls } = createFakeGateway({
+    endpoints: {
+      'session/modelCatalog': () => ({ groups: entries, default: defaultSelection }),
+      'models/catalog': () => ({ groups: entries, default: defaultSelection }),
+      'session/selectModel': () => {
+        if (sessionNotFound) return { error: { code: 'session/not-found', message: 'session not found' } };
+        if (selectError) return { error: { code: 'session/model-unavailable', message: 'invalid model or effort' } };
+        return {};
+      },
     },
-    async stream() {
-      return (async function* () {
-        yield { type: 'baseline', value: { projections: { existing: { values: { modelSelection: selection } } } } };
-      })();
-    },
-  };
+    stream: () => (async function* () {
+      yield { type: 'baseline', value: { projections: { existing: { values: { modelSelection: selection } } } } };
+    })(),
+  });
   const services = new Map([
     ['agents', agents], ['sessions', { get: id => !withoutSessionRegistry && id === 'existing' ? session : undefined }],
     ['llm', { listProviders: async () => [], listConfigurableProviders: async () => [], resolveModelInfo: async () => ({ inputModalities: [] }) }],

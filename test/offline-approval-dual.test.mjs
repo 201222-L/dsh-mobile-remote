@@ -46,6 +46,9 @@ class FakeResponse extends EventEmitter {
 		super();
 		this.headersSent = false;
 		this.chunks = [];
+		// 上游 3.3.0+：「手机在线」判据读 `socket.destroyed`（半开连接不算在线）。
+		// 真实 http.ServerResponse 的 socket 由 node 创建，这里显式建模。
+		this.socket = { destroyed: false, setKeepAlive() {}, setNoDelay() {} };
 	}
 	writeHead(statusCode) {
 		this.statusCode = statusCode;
@@ -61,6 +64,7 @@ class FakeResponse extends EventEmitter {
 	}
 	destroy() {
 		this.destroyed = true;
+		this.socket.destroyed = true;
 		this.emit("close");
 	}
 }
@@ -152,6 +156,19 @@ const approvalRequest = (sessionId = "session-A") => ({
 	reason: "needs approval",
 });
 
+/**
+ * 从 SSE 回放帧里取当前待答审批的 approvalId/rpcId（R16：身份每次请求唯一）。
+ * 打开连接读取 pendingFrames 回放后立即关闭，不改变"手机离线"的判定。
+ */
+async function pendingApprovalIds(harness) {
+	const res = new FakeResponse();
+	harness.route("/m/api")(new FakeRequest("/m/api/events"), res);
+	await sleep(10);
+	const text = res.chunks.join("");
+	res.destroy();
+	return [...text.matchAll(/"type":"approval\/requested"[^}]*?"approvalId":"([^"]+)"/g)].map((m) => m[1]);
+}
+
 /** 手机端应答（与 App 相同的那条 HTTP 通路）。 */
 const respond = (harness, sessionId, rpcId, outcome) =>
 	call(harness.route("/m/api"), {
@@ -178,8 +195,10 @@ test("离线审批：没有手机连接时也建条目（旧行为是立刻 next
 		assert.equal(diag.checks.pendingFrames, 1, "离线时必须写回放帧，供重连补发");
 		assert.equal(nextCalled, 1, "桌面兜底仍应被放行（双端呈现）");
 
-		// 手机应答后：拿到的就是手机的值，条目清空
-		const answered = await respond(harness, "session-A", "session-A:call-1", "allowed-once");
+		// 手机应答后：拿到的就是手机的值，条目清空。
+		const [approvalId] = await pendingApprovalIds(harness);
+		assert.ok(approvalId, "回放帧必须带 approvalId");
+		const answered = await respond(harness, "session-A", approvalId, "allowed-once");
 		assert.equal(answered.status, 200, "手机应答应被接受");
 		assert.equal(await pending, "allowed-once");
 		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0);
@@ -200,7 +219,8 @@ test("离线审批：mobile 模式下 with offlineAlsoDesktop=false 时独占，
 		assert.equal(nextCalled, 0, "独占模式下不得调用 next()（否则桌面会弹卡）");
 		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 1);
 
-		const answered = await respond(harness, "session-A", "session-A:call-1", "rejected");
+		const [approvalId] = await pendingApprovalIds(harness);
+		const answered = await respond(harness, "session-A", approvalId, "rejected");
 		assert.equal(answered.status, 200, `手机应答应被接受：${JSON.stringify(answered.body)}`);
 		assert.equal(await pending, "rejected");
 	} finally {
@@ -249,7 +269,8 @@ test("双端竞速：没有桌面客户端（下游 unavailable）时仍等手�
 		assert.equal(before.checks.pendingFrames, 1, "回放帧同样不能被提前清掉");
 
 		// 手机作答后，最终结果必须是手机的值，而不是 unavailable
-		const answered = await respond(harness, "session-A", "session-A:call-1", "allowed-once");
+		const [approvalId] = await pendingApprovalIds(harness);
+		const answered = await respond(harness, "session-A", approvalId, "allowed-once");
 		assert.equal(answered.status, 200, `手机应答应被接受：${JSON.stringify(answered.body)}`);
 		assert.equal(await pending, "allowed-once", "手机作答应胜过下游的 unavailable");
 		await sleep(30);
@@ -259,19 +280,43 @@ test("双端竞速：没有桌面客户端（下游 unavailable）时仍等手�
 	}
 });
 
-// ───────── 4. 超时 fail-close：内核不会悬挂 ─────────
+// ───────── 4. 离线接管不设超时（离线不超时方案） ─────────
 
-test("离线超时：到点返回 rejected（超时自动拒绝），不把内核永远挂住", async () => {
+test("离线接管不设超时：offlineHoldMs 数值不再作为等待上限，条目留在结算前", async () => {
+	// 旧行为：offlineHoldMs=80 → 80ms 后 fail-close 成 rejected。
+	// 离线不超时方案：离线不 arm 任何定时器，80ms / 更久之后仍可应答。
 	const harness = createHarness({ config: { offlineHoldMs: 80, offlineAlsoDesktop: false } });
 	try {
-		const started = Date.now();
-		const outcome = await harness.approval()(approvalRequest(), async () => new Promise(() => {}));
-		const elapsed = Date.now() - started;
+		const pending = harness.approval()(approvalRequest(), async () => new Promise(() => {}));
+		await sleep(250); // 远超旧 offlineHoldMs=80ms
+		assert.equal(
+			(await diagnostics(harness)).checks.pendingApprovals,
+			1,
+			"离线条目不得再按 offlineHoldMs 超时取消",
+		);
 
-		// PR #59：超时结算从 unavailable 改为 rejected，用户能看到「超时自动拒绝」
+		const [approvalId] = await pendingApprovalIds(harness);
+		assert.ok(approvalId, "离线条目仍应能通过回放拿到 approvalId");
+		const answered = await respond(harness, "session-A", approvalId, "allowed-once");
+		assert.equal(answered.status, 200, `离线很久后仍应可应答：${JSON.stringify(answered.body)}`);
+		assert.equal(await pending, "allowed-once", "手机最终应答应结算条目（不是超时 rejected）");
+		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0);
+	} finally {
+		harness.clean();
+	}
+});
+
+test("offlineHoldMs=0：离线不接管，保持 v3.2.0「离线一律交桌面 GUI」行为", async () => {
+	const harness = createHarness({ config: { offlineHoldMs: 0, offlineAlsoDesktop: false } });
+	try {
+		let nextCalled = 0;
+		const outcome = await harness.approval()(approvalRequest(), async () => {
+			nextCalled += 1;
+			return "rejected";
+		});
+		assert.equal(nextCalled, 1, "offlineHoldMs=0 时不得接管，应放行桌面");
 		assert.equal(outcome, "rejected");
-		assert.ok(elapsed >= 60, `应按 offlineHoldMs 超时（实际 ${elapsed}ms）`);
-		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0, "超时后条目必须清空");
+		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 0, "不建条目");
 	} finally {
 		harness.clean();
 	}
@@ -322,4 +367,50 @@ test("双端同显：approvalMode=both 且手机在线时，桌面仍应收到�
 	} finally {
 		harness.clean();
 	}
+
+// ───────── R16：同一 callId 的连续新审批必须再次提醒 ─────────
+
+test("R16：同一 callId 的两次新审批身份不同，先解决一次不影响另一次", async () => {
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const handler = harness.approval();
+		const firstPending = handler(approvalRequest(), async () => "next");
+		await sleep(20);
+		// 同一工具在工具体内再次发起 sandbox escalation：callId 相同、reason 不同。
+		const secondPending = handler({ ...approvalRequest(), reason: "sandbox escalation" }, async () => "next");
+		await sleep(20);
+
+		const ids = await pendingApprovalIds(harness);
+		assert.equal(ids.length, 2, `两条新审批都必须有回放帧：${JSON.stringify(ids)}`);
+		assert.notEqual(ids[0], ids[1], "同一 callId 的两次审批身份必须不同");
+		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 2);
+
+		// 解决第一条：第二条必须仍然待答（不被 resolved 身份误杀）。
+		const first = await respond(harness, "session-A", ids[0], "allowed-once");
+		assert.equal(first.status, 200);
+		assert.equal(await firstPending, "allowed-once");
+		assert.equal((await diagnostics(harness)).checks.pendingApprovals, 1, "第二条新审批不得被第一条的 resolved 身份吞掉");
+		const second = await respond(harness, "session-A", ids[1], "rejected");
+		assert.equal(second.status, 200);
+		assert.equal(await secondPending, "rejected");
+	} finally {
+		harness.clean();
+	}
+});
+
+test("R16：同一请求断线重连回放仍用同一身份（保留重放去重）", async () => {
+	const harness = createHarness({ config: { approvalMode: "mobile", offlineAlsoDesktop: false } });
+	try {
+		const handler = harness.approval();
+		const pending = handler(approvalRequest(), async () => "next");
+		await sleep(20);
+		const first = await pendingApprovalIds(harness);
+		const replay = await pendingApprovalIds(harness);
+		assert.deepEqual(replay, first, "同一待答请求的回放必须复用 identity");
+		await respond(harness, "session-A", first[0], "rejected");
+		assert.equal(await pending, "rejected");
+	} finally {
+		harness.clean();
+	}
+});
 });

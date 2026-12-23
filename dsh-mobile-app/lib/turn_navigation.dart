@@ -9,6 +9,8 @@
 
 import 'dart:math' as math;
 
+import 'package:clock/clock.dart' as time;
+
 /// 一轮在刻度轨上的定位信息。
 ///
 /// [seq] 是该轮 `turn/start` 事件的持久序号——它天然就是"定位到这一轮"的锚点，
@@ -442,8 +444,9 @@ class TurnLocator {
     this.viewportExtent = _zeroExtent,
     this.maxAttempts = kTurnLocateMaxAttempts,
     this.timeout = const Duration(milliseconds: kTurnLocateHardCapMs),
+    // Widget 测试按 pump 推进虚拟时间，避免把机器负载算进定位预算。
     DateTime Function()? clock,
-  }) : _clock = clock ?? DateTime.now;
+  }) : _clock = clock ?? time.clock.now;
 
   /// 跳到某个可滚动偏移。
   final void Function(double offset) scrollTo;

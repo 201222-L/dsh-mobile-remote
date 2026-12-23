@@ -21,6 +21,7 @@ import 'package:flutter_test/flutter_test.dart';
 Map<String, dynamic> _fixture() => {
   'runtime': {
     'form': 'cli',
+    'dshVersion': '0.3.0-rc.4',
     'host': '192.168.1.5',
     'port': 3080,
     'cwd': '/home/user/project',
@@ -129,6 +130,7 @@ void main() {
 
       // 运行形态/常用状态值
       expect(text, contains('运行形态: 命令行 / 网页'));
+      expect(text, contains('DSH 内核 0.3.0-rc.4'));
       expect(text, isNot(contains('cli · ')));
       expect(text, contains('192.168.1.5:3080'));
       expect(text, contains('/home/user/project'));
@@ -191,6 +193,7 @@ void main() {
       final text = buildDiagnosticsText(_fixture());
 
       expect(text, contains('Mode: CLI / Web'));
+      expect(text, contains('DSH runtime 0.3.0-rc.4'));
       expect(text, contains('Phone connections = 1'));
       expect(text, contains('Oldest connection age (ms) = 1234'));
       expect(text, contains('SSE connections = '));
