@@ -90,6 +90,15 @@
 - **第三方推送通道脱敏（v2.6）**：Server酱/ntfy/Bark/generic 等推送默认只收到「事件类型 + 会话短码」（`pushContent: minimal`），会话标题/错误详情等核心内容默认不出本机；仅显式配置 `pushContent: standard` 后外发——第三方服务不可信。
 - **用量与额度投影（v3.2）**：`/m/api/account-usage` 只返回成功来源的余额/配额、脱敏 Codex 账户标签和汇总失败数；DeepSeek/OpenCode Go 密钥与 Codex OAuth token 永不进入响应、App 日志或持久化文件。OpenCode Go 只请求固定官方 HTTPS 端点；Codex 启用代理但代理不可用时拒绝直连。服务端只保留 60 秒进程内快照，单来源失败不回退到过期数据。
 - **桌面宠物 overlay 面板脱敏（v3.2）**：桌面宠物是 **`TYPE_APPLICATION_OVERLAY` 系统级浮层**，可能出现在锁屏、他人可见、或覆盖其它应用之上。因此面板的用量与额度区块只展示来源标题、金额文字与配额细条/颜色；**不显示账户身份（displayName/maskedEmail）**、不显示任何聚合或换算数值；配额窗口永不相加。数据仅按需获取（展开面板时，客户端节流）、失败沿用旧值并标注相对时间，不新增后台轮询或持久化。
+
+### 语音输入与诊断（/voice/*）
+
+- **宿主不持有/不落盘音频**：`/m/api/voice/transcribe` 只在请求处理期间内存持有 base64/WAV；不写 WAV/临时文件，不把音频、转写文本、Key、provider 原始错误或 URL 写日志/SSE/会话事件/附件；失败只回稳定码。音频与转写文本的生命周期由请求/响应决定。
+- **云端 Key 边界**：DeepSeek Key 只从电脑端 `credentials`（`DEEPSEEK_API_KEY`）或进程环境变量读取，仅用于向 `https://api.deepseek.com/v1/tools/asr` 发起云端 provider 请求的 `Authorization` 头；`/voice/catalog` 只探测“是否存在”，永不返回 Key、长度、前缀或凭据引用；宿主日志/错误/诊断不包含 Key。
+- **云端外发是显式用户动作**：仅当客户端显式调用 `POST /voice/transcribe { providerId: "deepseek-cloud" }` 时才把音频从电脑端发往 DeepSeek；`catalog`/`prepare`/`diagnostics` 不读取音频、不上传；**不自动回退/切换 provider、不自动重试、不隐式启用**。移动端必须在首次使用云端前取得用户对“音频离开电脑、发往第三方 DeepSeek、按音频时长计费”的明确同意，并在界面持续标识；无 Key 时云端不可用且不得静默切到其它方式。具体客户端入口与同意交互随移动端接入单独验收（本机能力见 03-api §6.33）。
+- **诊断端点最小化**：`/voice/diagnostics` 只接受固定白名单（schema/method/reason/errorCode/occurredAt/diagnostics 五字段），4 KiB 上限，60 s/10 条且 2 s 最小间隔限流；只写宿主一行日志，不接受/不记录音频、转写文本、Key、用户名、绝对路径或自由文本；未知键整条拒绝。诊断能力仅在客户端声明 `voiceDiagnostics` 时上报，旧宿主不支持。
+- **鉴权/网络边界**：`/voice/*` 与其它 `/m/api/*` 共用全局 Host 校验与访问口令；云端流量走宿主到 DeepSeek 的 HTTPS（与宿主其它模型请求同网络策略），手机到宿主仍按本文 §3 传输安全要求（可信局域网/虚拟组网 + 口令或 HTTPS 反代）。不使用明文公网直连语音。
+- **测试**：自动化测试用假 `speechToText`/`speechController`/`credentials`/`fetch`/`profileContext` 与合成 WAV；不得使用真实 Key、真实录音、设备凭据或外部网络。真机麦克风/系统识别/真实计费只作为后续移动端验收项。
 ## 7. 安全测试要点（并入 05-test-cases.md）
 1. 口令启用后：未认证访问 bootstrap/send/events/history 返回 401；错误口令 401。
 2. 口令关闭时：以上端点返回 200。
@@ -97,6 +106,7 @@
 4. `/m/api/qr-config`：非 loopback 来源 → 403；loopback → 200。
 5. 系统监听 0.0.0.0 后，从另一台设备验证。未配置口令时拒绝访问，启用后须携带正确口令。确认公网端口未开放。
 6. LAN 桥：未配置口令/短于 16 字符 → `diagnostics.runtime.lanBridge.listening=false` 且日志有拒绝提示；配置正确 → listening=true，经桥访问 bootstrap 200、无口令 401、`/m/api/qr-config` 与 `/api/*` 一律 404（模拟环境若无法真机，用另一台同网设备 curl 验证）。
+7. 语音：`/voice/*` 无凭证 401、错误 Host 403；`transcribe` 的非法 base64/WAV、超时长、超体限、未知 provider、未准备、并发超限分别返回稳定码且不调用 provider；日志/响应不含 Key/音频/转写文本/上游原文；`/voice/diagnostics` 未知键/超 4 KiB/限流/日志脱敏；无 `speechToText` 时 catalog 仍返回云端可用子集且 host-local 标不可用，不伪造可用。
 ## 8. 运维约束（与 06-install-run.md 联动）
 - 启用 0.0.0.0 前确认网络为可信 WiFi；离开可信网络前确认服务未在公网可达。
 - 建议（非强制）在 profile 配置中启用口令；口令变更 = 改配置 + 重启 dsh。

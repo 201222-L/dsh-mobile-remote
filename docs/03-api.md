@@ -61,6 +61,11 @@
 | GET/HEAD | `/m/api/host-settings` | 电脑端设置只读投影（宿主固定白名单 + 三层脱敏，永不写入） | 是 |
 | GET/HEAD | `/m/api/skills` | 技能目录（会话 cwd 作用域；只下发 name/description/whenToUse/modelInvocable，缺失降级为 `unavailable`） | 是 |
 | GET/HEAD | `/m/api/git/tags` | 仓库 tag 列表（只读；annotated 元数据、非 commit 目标标注、最多 5000 条） | 是 |
+| GET | `/m/api/voice/catalog` | 语音识别能力、录音上限与云端凭据存在性（只读；无宿主语音服务时仍返回云端可用子集） | 是 |
+| POST | `/m/api/voice/prepare` | 触发/加入指定语音 provider 的准备（显式 `providerId`，不自动准备） | 是 |
+| POST | `/m/api/voice/prepare/cancel` | 取消指定语音 provider 的准备（显式取消，不等同于断开连接） | 是 |
+| POST | `/m/api/voice/transcribe` | 语音转写（规范 16 kHz 单声道 PCM16 WAV 的 base64；音频只在内存） | 是 |
+| POST | `/m/api/voice/diagnostics` | 系统识别失败诊断摘要（只写宿主日志；固定白名单 + 限流） | 是 |
 
 ## 3. 端点详述（v1 既有端点）
 ### 3.1 GET /m/api/bootstrap
@@ -99,6 +104,8 @@
 - `agents[].status`：`"running" | "idle"`（映射自 agent 状态与最近事件推断）。
 - `capabilities.turnOutline`：轮次大纲能力位（轮次导航）。宿主**真的注册了** `turnOutline` 投影单元、且投影感知观察面（`sessionQuery.observeSession`）可用时，返回 `{ "version": 1, "supported": true, "unloaded": true, "truncated": true }`——`unloaded` 表示未加载轮次也可跳转、`truncated` 表示超过体积上限会显式截断；否则返回 `{ "version": 1, "supported": false }`。**不按宿主版本号推断**：旧宿主/裁剪宿主显式声明不支持，App 据此退回「只用已加载轮次」的降级行为。SSE hello 的同名字段与该处**同判据、同形状**（见 §3.6 与 §6.18）。
 - `capabilities.hold`：手机端待办（提问/审批）等待上限。本次起增加离线语义：`{ "version": 1, "onlineMs": 3600000, "offlineMs": 0, "offlineNoTimeout": true, "offlineTakeover": true }`。`onlineMs` 是在线 fail-close 上限（跟随 `pendingTimeoutMs`，默认 1 小时）；`offlineNoTimeout: true` 表示手机离线时**不按时间取消**提问/审批，此时 `offlineMs` 固定为 `0`——**0 = 无时间上限，不是立即取消**；App 读到 `offlineNoTimeout === true` 时不得展示「离线 5 分钟后取消」类倒计时/提示，缺该位（旧宿主）时保持旧行为。`offlineTakeover` 表示离线时手机侧是否仍建条目（由 `offlineHoldMs > 0` 决定；`false` = 离线一律交桌面 GUI）。离线条目靠结算 / 另一端先答 / Context 释放 / 容量逐出清理；容量逐出与插件卸载均按条目来源收尾：本地接管条目结算（审批 `rejected`、提问 `UserQuestionError`），`$events` 条目只撤卡（`resolved` + `outcome: "cancelled"`）、结算权仍归网关（见 §3.6 与 `docs/09-compatibility.md`）。bootstrap 与 SSE hello 同判据、同形状。
+- `capabilities.speech`：语音能力只读投影（与 SSE hello 同判据、同形状）。`{ supported, reason, maxAudioBytes, maxDurationSeconds, providers[] }`；只读宿主 `speechToText`/`speechController` 投影，不 prepare、不下载、不转写、不写 profile、不读凭据、不发起网络请求；缺服务或投影异常时 `supported:false` + 稳定 `reason`（fail-closed）。它只描述宿主语音服务是否可用；**云端可用性/准备状态/上限以 `GET /m/api/voice/catalog` 为准**（凭据探测是异步的，不放进 bootstrap）。缺该键的旧宿主由 App 按不支持处理。
+- `capabilities.voiceDiagnostics`：系统识别失败诊断上报能力位 `{ "version": 1, "supported": true }`；旧宿主不声明 → App 只做本地诊断，不上报、不重试。SSE hello 同形状。
 - 未认证：`401`（见通用约定）。
 ### 3.2 POST /m/api/send
 **请求**
@@ -269,7 +276,7 @@
 | `turn/end` | `{ turn: number, reason: object }` |
 | 其他 | 保留 `type`、`seq` 和详情指针；调试模式展开无损数据 |
 
-**控制帧**：连接建立后立即 `data: {"type":"hello","serverTime":...,"capabilities":{"eventTimeline":{...},"turnOutline":{...},"hold":{...}}}`；每 25s `: ping` 注释行。bootstrap 同样返回这些能力；`turnOutline`、`hold` 与 bootstrap 同判据、同形状（见 §3.1、§6.18），客户端应按能力协商而不是按版本号猜测。
+**控制帧**：连接建立后立即 `data: {"type":"hello","serverTime":...,"capabilities":{"eventTimeline":{...},"turnOutline":{...},"speech":{...},"voiceDiagnostics":{...},"hold":{...}}}`；每 25s `: ping` 注释行。bootstrap 同样返回这些能力；`turnOutline`、`speech`、`voiceDiagnostics`、`hold` 与 bootstrap 同判据、同形状（见 §3.1、§6.18、§6.33），客户端应按能力协商而不是按版本号猜测。
 **错误语义**：鉴权失败在连接建立阶段以 `401` HTTP 状态返回（EventSource 会触发 error 事件，客户端转登录态）。
 
 ### 3.6b SSE 帧类型汇总（v2.3+ 扩展）
@@ -1193,7 +1200,7 @@ graph 的每个提交与 commit 详情都**保留旧的** `refs: string[]`（dep
 
 - **不按宿主版本推断**（ADR 0017）：服务缺失或方法不是函数时 `changed=false`、`changesDiff=false`，形状仍完整下发；探测过程不抛错。
 - 旧插件完全不下发该能力位，App 视为全部不可用并隐藏两张轮末卡。
-- SSE `hello` 的 `capabilities` 对象同时包含 `eventTimeline` / `turnOutline` / `fileRange` / `turnTail` / `toolCards` / `hold`；§3.6 的示例只截取了前两项。
+- SSE `hello` 的 `capabilities` 对象同时包含 `eventTimeline` / `turnOutline` / `fileRange` / `turnTail` / `toolCards` / `speech` / `voiceDiagnostics` / `hold`；§3.6 的示例只截取了前两项。
 
 缺服务时的声明：
 
@@ -2509,3 +2516,143 @@ retry-after: 5
 ### 连接档案与宿主标识（#99）
 
 `GET /m/api/bootstrap` 的 `plugin.hostId` 与 SSE `hello.hostId` 为同一 DSH 主目录的随机安装标识。只用于区分电脑和检测地址变化，不能替代口令或 TLS。主目录只读且没有可用标识时返回空串，兼容旧插件。手机以本地档案和宿主标识隔离状态，每次只激活一个连接。口令由 Android Keystore 保护，档案中只存连接地址、挂载路径、显示名称、备注和状态等非凭据信息。
+
+### 6.33 语音输入与诊断（`/voice/*`）
+
+宿主提供语音识别能力投影、准备/取消准备、一次性转写与系统识别失败诊断上报。所有端点都走全局 Host 校验与鉴权门（见 §1、`04-security.md`），旧宿主不注册这些路径 → `404 not-found`。**不提供** `configure`（手机端不能写宿主 profile）、`send`、任何会话事件/附件或音频落盘入口。
+
+#### 6.33.1 能力位
+
+`GET /m/api/bootstrap` 与 SSE `hello` 的 `capabilities` 同时声明：
+
+- `speech`：同步只读投影 `{ supported, reason, maxAudioBytes, maxDurationSeconds, providers[] }`。只读宿主 `speechToText`/`speechController`，不读凭据、不 prepare、不下载、不写 profile、不发网络请求；无语音服务/投影异常时 `supported:false` 并给稳定 `reason`（`speech-service-missing` / `projection-failed` / `snapshot-unavailable`，fail-closed）。
+- `voiceDiagnostics`：`{ "version": 1, "supported": true }`，表示 `/voice/diagnostics` 可上报；旧宿主缺键时客户端不得上报。
+
+`speech.providers[]` 与 catalog 的 provider 投影同源（`id` / `name` / `location` / `languages` / `preparation`，仅白名单字段；自由字符串经安全过滤，URL/凭据/路径/查询串/长 base64 一律丢弃）。**`speech` 只表示宿主语音服务是否可用；云端是否配置、provider 准备进度与录音上限的权威值以 `/voice/catalog` 为准**（凭据解析是异步的，不进入 bootstrap/hello）。
+
+#### 6.33.2 `GET /m/api/voice/catalog`
+
+返回当前权威能力、录音上限、音频格式与 provider 列表；每次现取，不读缓存、不 prepare、不下载、不读凭据内容（云端只探 Key 是否存在）。
+
+```json
+{
+  "ok": true,
+  "supported": true,
+  "maxAudioBytes": 4194304,
+  "maxDurationSeconds": 120,
+  "audioFormat": {"container":"wav","codec":"pcm16","sampleRate":16000,"channels":1,"bitsPerSample":16},
+  "providers": [
+    {"id":"sensevoice-local","name":"SenseVoiceSmall (INT8)","location":"host-local","languages":["auto","zh","en"],"preparation":"ready","configured":true},
+    {"id":"deepseek-cloud","name":"DeepSeek ASR (cloud)","location":"cloud","languages":["auto","zh","en","yue","ja","ko"],"preparation":"","configured":false}
+  ]
+}
+```
+
+- `maxAudioBytes` / `maxDurationSeconds`：宿主 `speechController` 投影优先，非法/缺失回退默认 4 MiB / 120 s；不会放大到 provider 之上（云端另有 8 MiB / 120 s 硬上限）。
+- `providers[]` 字段纪律：`preparation` 为扁平 `phase[:step]` 白名单枚举（未知 → `unknown`）；`preparationProgress` 仅在 `downloading` 且数字合法时出现；`setupEstimate` 四项（`diskBytes`/`memoryBytes`/`minutesMin`/`minutesMax`）齐备才出现。`downloadSources`、URL、源、错误原文一律不投影。
+- `configured`：云端 provider 由宿主 `DEEPSEEK_API_KEY` 凭据/环境变量**存在性**决定；Key 不进入响应/日志/错误。本地 provider 恒 `true`（不可用占位不带 `configured`）。
+- **无宿主语音服务时的降级**：只要云端 provider 已构造，仍返回 `200 ok:true supported:true` 的可用子集：云端 + host-local 显式不可用占位。host-local 占位形状 `{id:"sensevoice-local", name:"SenseVoice (host-local)", location:"host-local", languages:[], available:false, reason}`，`reason` 只允许：
+  - `voice-input-bundle-disabled`：profile 的 `dsh.profile.bundles` 未声明实验性语音输入 bundle；
+  - `voice-input-bundle-pending-restart`：已声明 bundle 但 `speechToText` 服务尚未加载（需重启宿主）；
+  - `speech-service-missing`：无法判定 profile/形状异常（保持 fail-closed，不猜）。
+
+  读取 profile 只针对当前 `profileContext.dir` 下的 `package.json`，只读、不写 profile、不加载 bundle；路径/文件内容/解析错误不出响应/日志。无 controller、无 service 且无静态云端 provider 时返回 `503 speech-service-missing`（不伪造空 roster）。
+- 其他失败：`503 snapshot-unavailable`（快照形状异常/无 provider）、`503 projection-failed`、`503 speech-service-missing`；错误体只有稳定 `{ "error": code }`，无 detail/上游原文。
+
+#### 6.33.3 `POST /m/api/voice/prepare` 与 `POST /m/api/voice/prepare/cancel`
+
+请求体均为：`{ "providerId": "<catalog 中的 id>" }`。`providerId` 必须显式且存在于本次 roster；**不允许默认 provider 或自动切换**。
+
+- **prepare**：用户显式触发后调用（App 必须先取得用户对下载/准备成本的确认）；对宿主 `speechController.prepare(providerId)` 做 join-or-start（幂等），完成后立即回读状态。响应 `200 { "ok": true, "provider": {…catalog provider 投影…} }`。
+  - 云端 provider 按设计无准备流程 → `400 provider-not-preparable`；未知/缺失 provider → `400 unknown-provider`；无 controller → `503 speech-service-missing`；准备调用异常/状态回读失败 → `503 projection-failed` 或 `502 transcription-failed` 等稳定码。
+  - catalog 与 transcribe 都不会隐式触发准备。
+- **prepare/cancel**：显式取消准备，断开 HTTP 连接**不代表**取消准备（客户端必须显式调用本端点）。调用 `speechController.cancelPreparation(providerId)`，默认 60 s 超时；完成后回读 provider 状态。响应同 prepare。
+  - 未知 provider → `400 unknown-provider`；超时 → `504 cancel-timeout`；无 controller → `503 speech-service-missing`；provider 不可取消时按 controller 错误映射（`projection-failed` / 稳定码）。
+
+#### 6.33.4 `POST /m/api/voice/transcribe`
+
+请求：
+
+```json
+{ "providerId": "sensevoice-local", "language": "zh", "audioBase64": "<规范 WAV 的 canonical base64>" }
+```
+
+响应（成功 `200`）：
+
+```json
+{ "ok": true, "text": "……", "audioSeconds": 3.2, "inferenceSeconds": 0.42 }
+```
+
+- **校验顺序（全部在调用 provider 之前）**：显式 `providerId` 必须是本次 roster 成员 → body 体限 → canonical base64 → 规范 WAV/时长 → 可选 `language` 合法性（非空、≤ 32、若 provider 声明 languages 则必须被接受）→ provider 处于 `ready`/`standby` 准备阶段 → 并发闸门 → provider 调用。任何一步失败都不会把音频送去识别。
+- **音频格式（唯一）**：16 kHz、单声道、PCM16、16-bit、byteRate 32000、RIFF/WAVE/fmt/data 头与长度一致、`(len-44) % 2 === 0` 的规范 WAV。`audioBase64` 必须是**canonical base64**（`Buffer.from(decoded).toString('base64') === encoded`）；非规范/截断/超长均拒绝。`language` 本轮 App 通常不传（由宿主默认 `auto`）；传了必须合法。
+- **体限**：`voiceBodyLimit(maxAudioBytes) = min(16 MiB, max(8 MiB, ceil(maxAudioBytes * 4 / 3) + 8192))`；`maxAudioBytes` 取宿主上限、默认 4 MiB；`content-length` 超限先回 `413 audio-too-large`，无该头时由读取器兜底。
+- **并发/取消/超时**：全进程同时转写上限 2，超出 `409 busy`（不排队）；客户端断开或宿主卸载通过 `AbortSignal` 中止在飞调用（无响应）；取消准备走 `prepare/cancel`，不等同于断开。provider 自己负责转发时长边界；云端单次调用另有 180 s 兜底超时（`504 upstream-timeout`）。
+- **结果**：只输出 `text`（≤ 20000 字符；空串是合法“未识别到语音”）、`audioSeconds`、`inferenceSeconds`；不返回音频、provider 原文、URL 或凭据。转写**不幂等**：一次请求 = 一次 provider 调用；失败**不自动重试、不切换 provider**。
+- **无 `speechController` 时**：云端 `deepseek-cloud` 可走 adapter 直连（不经过宿主 controller）；host-local 仍 `503 speech-service-missing`（fail-closed）；输入校验/体限/并发/错误码不变。
+- **DeepSeek 云端 provider**：id `deepseek-cloud`、location `cloud`、languages `auto|zh|en|yue|ja|ko`、无 preparation。仅当显式传入 `providerId:"deepseek-cloud"` 时，宿主从电脑端 `credentials` 的 `DEEPSEEK_API_KEY`（或环境变量，与 `/balance` 同源）取 Key，向 `https://api.deepseek.com/v1/tools/asr` 发送 `multipart/form-data`（`file` 字段名 `speech.wav`，`audio/wav`）；Authorization 仅在请求头。Key 缺失/无效分别映射 `credentials-missing` / `credentials-invalid`，上游状态码映射见 §6.33.6。**宿主不会在 catalog/prepare/诊断中读取或回显 Key，也不会未经 `/voice/transcribe` 显式调用就上传音频。**
+
+#### 6.33.5 `POST /m/api/voice/diagnostics`
+
+App → 宿主的**只读**系统识别失败摘要：只写宿主一行日志，不落盘、不转发、不进 SSE/会话/附件。
+
+请求（固定白名单，未知键/缺键/类型不符/超长一律整条拒绝）：
+
+```json
+{
+  "schema": 1,
+  "method": "system",
+  "reason": "audio",
+  "errorCode": 5,
+  "occurredAt": "2026-12-02T17:00:00.000Z",
+  "diagnostics": {
+    "recognitionAvailable": true,
+    "recognizerService": "com.google.android.googlequicksearchbox",
+    "languageTag": "zh-CN",
+    "deviceLocale": "zh-CN",
+    "sdkInt": 34
+  }
+}
+```
+
+- `schema` 必须为 `1`；`method` ∈ `system|host-local|deepseek-cloud`（当前 App 主要上报 `system`）；`reason` ∈ `permission|audio|busy|no-match|timeout|network|system`；`errorCode` 为整数（-1..10000）或 `null`；`occurredAt` 为可解析的 ISO 时间串（≤ 32 字符）；`diagnostics` 可选，若提供则五个键必须齐全，`recognizerService` 只能匹配 `[A-Za-z0-9._-]{0,128}`，语言/地区标签匹配 `[A-Za-z0-9-]{0,35}`，`sdkInt` 为 0..1000 整数。
+- **体限 4 KiB**：`content-length` 超限先 `413 payload-too-large`；解析失败或白名单校验失败 → `400 invalid-diagnostic`（不打印请求体）。
+- **限流**：进程内滑动窗口 60 s 最多 10 条，且相邻两条至少间隔 2 s；超限 → `429 diagnostic-rate-limited` + `Retry-After`，被拒请求不增加计数。
+- 成功 → `200 { "ok": true, "logged": true }`，宿主 `logger.warn` 仅输出一行稳定摘要：
+  `mobile-remote: voice-diagnostic method=system reason=audio code=5 at=… recognitionAvailable=true service=… language=… locale=… sdk=34`。摘要不含音频、转写文本、Key、用户名、绝对路径或自由文本；日志写失败（logger 抛错）→ `503 diagnostic-unavailable`。方法非 POST → `405 method-not-allowed`。
+
+#### 6.33.6 错误码与状态
+
+所有语音端点错误体统一 `{ "error": "<稳定码>" }`，不回显 provider/上游原始 message、URL、Key、路径或音频。稳定码与 HTTP 状态：
+
+| HTTP | 稳定码 | 场景 |
+|---|---|---|
+| 400 | `bad-request` | JSON 体无效/缺参（`readJson` 通用错误） |
+| 400 | `unknown-provider` | `providerId` 缺失/不在 roster/语言不被 provider 接受 |
+| 400 | `provider-not-preparable` | 云端或无准备能力的 provider 被请求 prepare |
+| 400 | `invalid-audio` | 非 canonical base64、非规范 WAV、音频校验失败（含上游 400 映射） |
+| 400 | `audio-too-long` | 音频时长超过 `maxDurationSeconds` |
+| 400 | `invalid-diagnostic` | 诊断体解析/白名单校验失败 |
+| 409 | `provider-unprepared` | provider 尚未 ready/standby（含上游“not prepared”映射） |
+| 409 | `busy` | 转写并发达到全进程上限 2 |
+| 413 | `audio-too-large` | 转写体限/音频字节超限（含上游 413 映射） |
+| 413 | `payload-too-large` | 诊断请求体 > 4 KiB（含 `content-length` 预检） |
+| 429 | `diagnostic-rate-limited` | 诊断限流（带 `Retry-After`） |
+| 502 | `credentials-missing` / `credentials-invalid` | 云端 Key 缺失或上游 401/403 |
+| 502 | `transcription-failed` | 其它 provider/上游失败（默认稳定码） |
+| 503 | `speech-service-missing` | 无 `speechToText`/`speechController` 且无可用直连 provider |
+| 503 | `snapshot-unavailable` / `projection-failed` | 快照/投影失败（不伪造可用） |
+| 503 | `diagnostic-unavailable` | 宿主 logger 写失败 |
+| 503 | `upstream-busy` | 上游 429/503 |
+| 504 | `upstream-timeout` / `cancel-timeout` | 云端 408/504 或调用超时 / 取消准备超时 |
+| 405 | `method-not-allowed` | 方法不匹配 |
+| 401/403 | `auth-required` / `host-not-allowed` | 全局鉴权/Host 校验（见 §1、§4） |
+
+#### 6.33.7 隐私与显式同意
+
+- **手机永不接触 DeepSeek Key**：Key 只在电脑端 `credentials`/环境变量解析，只出现在云端 provider 的 Authorization 头；不进入 catalog、capability、诊断、错误 message、日志或 SSE。
+- **音频只在内存**：宿主不写 WAV/临时文件、不把音频/转写文本写日志、不进 SSE/会话事件/附件；转写文本仅作为本次 JSON 响应返回，是否插入输入框/发送由 App 用户显式决定。
+- **云端显式同意**：宿主只提供显式 `providerId` 的转写动作，**不自动选择/回退/重试** provider，不隐式购买；App 必须在首次启用云端识别前取得用户明确的音频外发与计费同意，并持续标识当前方式与可能计费；没有 Key 时云端不可用且不回退到其它方式。云端音频由电脑端发往 `https://api.deepseek.com/v1/tools/asr`，按音频时长计费（以 DeepSeek 官方说明为准；本插件不承诺价格）。
+- **诊断最小化**：诊断只接受固定白名单字段，4 KiB 上限，60 s/10 条 + 2 s 间隔限流；只写宿主日志，不落盘、不外发。
+- **旧宿主**：端点不存在 → `404 not-found`；客户端应按能力位/404 优雅降级，不伪造语音可用。
+
+> 验证：`test/voice-capabilities.test.mjs`、`test/voice-adapter.test.mjs`、`test/voice-cloud-provider.test.mjs`、`test/voice-endpoints.test.mjs`（端点鉴权/方法/体限/WAV/错误码/Key 与音频边界/解耦/直连）、`test/voice-diagnostics-endpoint.test.mjs`（白名单/4 KiB/限流/日志脱敏/能力位）、`test/voice-bundle-status.test.mjs`（profile bundle 状态与 catalog 三种原因）。全部使用假 speech/credentials/fetch/profileContext 与合成 WAV，不访问真实网络、不使用真实密钥/录音。
