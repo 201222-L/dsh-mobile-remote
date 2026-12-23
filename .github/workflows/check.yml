@@ -55,7 +55,7 @@ jobs:
           name: android-test-results
           path: dsh-mobile-app/build/app/reports
   macos-images:
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
