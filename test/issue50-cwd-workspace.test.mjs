@@ -13,6 +13,7 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createFakeGateway } from "./lib/fake-gateway.mjs";
 
 let apply;
 let normalizeServerPath;
@@ -152,16 +153,17 @@ function createHarness({ registry, agents } = {}) {
 		resolve: async (id) => ({ id }),
 		mount: async () => {},
 	});
-	// 0.2.x 形态（四参 invokeRpc）——apiRpc 按 arity 判代际
-	provided.set("typertGateway", {
-		async invokeRpc(endpoint, payload, signal, peer) {
-			void payload; void signal; void peer;
-			if (endpoint === "session/modelCatalog") {
-				return { ok: true, value: { default: { provider: "deepseek", model: "deepseek-flash" } } };
-			}
-			return { ok: true, value: {} };
+	// 0.2.x 形态（四参 invokeRpc）——apiRpc 按 arity 判代际。
+	// 改用**白名单**假网关（未声明端点回 gateway/invocation-unavailable），并显式声明两代
+	// 模型目录端点：端点改名/载荷漂移时这条用例必须变红。
+	const { gateway: typertGateway } = createFakeGateway({
+		endpoints: {
+			"session/modelCatalog": { default: { provider: "deepseek", model: "deepseek-flash" } },
+			"models/catalog": { default: { provider: "deepseek", model: "deepseek-flash" } },
+			"session/selectModel": {},
 		},
 	});
+	provided.set("typertGateway", typertGateway);
 	const ctx = {
 		webServer: {
 			host: "127.0.0.1",
