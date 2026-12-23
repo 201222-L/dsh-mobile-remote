@@ -600,7 +600,8 @@ class GitBrowserController extends ChangeNotifier {
         final fallback = _defaultBranch(repository, sorted);
         selected = fallback == null ? const [] : [fallback];
       }
-      // task-28：旧宿主无 graphTips（不支持 POST）→ 10/不限回退 5（一次性 clamp）。
+      // task-28：旧宿主无 graphTips（不支持 POST）→ 仅运行时把当前上限降回 5
+      // （一次性 clamp，不写回全局偏好）。
       if (!capabilities.supportsGraphPost &&
           _branchLimit != GitGraphBranchLimit.five) {
         _branchLimit = GitGraphBranchLimit.five;
