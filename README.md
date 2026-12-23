@@ -35,7 +35,9 @@
 - 🐋 **桌面宠物（大肥鱼）**：MIT 鲸尾女仆常驻桌面——任务/通知/余额驱动 16 组动作（思考、处理、等待、完成、出错、待机微动作）；点头部/身体/尾巴互动，双击摸头，拖动悬空+落地，长按打开旧迷你面板（运行中会话 / 通知 / 用量与额度 / 余额 / 打开 App / 去充值）；贴边 5 秒缩进 45% 并虚化，完成/等待/出错自动探头；支持三档大小与减少动效；**App 在前台时自动收起**（不与首页角色同屏、不挡按钮）；错过的通知也会补提示（气泡/角标/横幅）
 - 🎨 **外观：皮肤与图标**：四套皮肤（默认 / 深潜夜航 / 海盐汽水 / 鲸落星海，各含明暗两套）——三套大肥鱼皮肤下首页换成角色 Hero + 动态背景（气泡/声呐环/星尘月盘的 30fps 上限动画），角色可点头部/身体/尾巴互动、长按开面板；App 图标 8 款（原图标 / 深海头像 / 贝壳徽章 / 月夜潮线 / 奶油贴纸 / 鲸邮票 / 霓虹灯牌 / 鲸尾剪影），用 `activity-alias` 切换，默认与原图标逐像素一致
 - 💾 **体验打磨**：Agent 状态 bootstrap 同步（按钮/活动条即时反映 PC 状态）、下拉刷新收集地址（蒲公英/Tailscale 自动进候选）、聊天草稿保留（退出重进自动恢复）、首页改版（官方 logo / 新欢迎语 / 最近会话卡片滑动）、语言切换（中/英）
-- 📄 **文件预览与下载**：预览页右上角一键下载（轮末文件 + 会话文件浏览同一入口）；二进制/无法预览的文件显示**文件信息卡**（类型、大小、修改时间、前 64 字节 hexdump + 下载），大文件只取前缀不占内存（v3.5，issue #97）`r`n- 📶 **扫码连接**：桌面 dsh 设置页出现「连接移动端设备」二维码 → 手机 App 扫码即连（免输 IP/口令）
+- **我的电脑**（v3.7.0）在侧栏或设置里保存多台电脑，选中一台即可连接。每次只连接一台，升级时原来的连接会保留为「默认电脑」。首次更换地址时请重新输入口令。
+- **文件预览与下载**（v3.7.0）在会话文件和轮末预览中查看 Markdown 相对路径图片、PNG、JPEG、WebP、GIF 和 PDF。Android 支持 PDF 翻页与缩放。图片和 PDF 预览上限为 8 MiB，超限或无法解析时仍可下载。Windows 和 macOS 宿主需保留 npm 的可选依赖才能在 Markdown 中读取工作区图片。
+- 📶 **扫码连接**：桌面 dsh 设置页出现「连接移动端设备」二维码 → 手机 App 扫码即连（免输 IP/口令）
 - 🩺 **环境诊断**：一键查看当前环境各项能力（含问询/审批桥状态），升级/排障一目了然
 - 🧩 **插件动作区**：第三方插件注册的动作自动出现在移动端（可选）
 - 🖼️ **原生 App**：`dsh-mobile-app/` 子目录，Flutter 原生实现，与网页端共享同一 API 与设计
@@ -74,7 +76,7 @@
 > ⚠️ **官方安装来源**：本仓库的 [GitHub Releases](https://github.com/201222-L/dsh-mobile-remote/releases)（`dsh-mobile-remote-X.Y.Z.tgz` + `DSH-Remote-vX.Y.Z.apk`），以及作者维护的 `@polaris-l/dsh-mobile-remote`（仅旧版，未随新版发布）。
 > npm 上**其他 scope 下的同名包**（或版本号高于本仓库最新 Release 的包）属于第三方分发，不是本项目发布；用这些包时请一并说明版本号，否则没法按上游代码排查。
 
-> 🤖 **让 DSH 的 agent 自动安装**：直接告诉 agent「按本仓库 docs/06 安装 dsh-mobile-remote 插件」即可。agent 默认会采用下面的「方式一」，拉取的就是**当前正式版**（main 分支永远保持完整可发布状态，版本号与最新 Release 一致）。需要与手机 App 精确配对时，把依赖写成 `"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.6.0"`。
+> 🤖 **让 DSH 的 agent 自动安装**：直接告诉 agent「按本仓库 docs/06 安装 dsh-mobile-remote 插件」即可。agent 默认会采用下面的「方式一」，拉取的就是**当前正式版**（main 分支永远保持完整可发布状态，版本号与最新 Release 一致）。需要与手机 App 精确配对时，把依赖写成 `"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.7.0"`。
 
 ### 方式一：命令行 dsh web（web 版流程）
 
@@ -208,7 +210,7 @@ pushUrls:
 
 ## 兼容性
 
-- **DSH 版本**。v3.6.0 已在 DSH Web 上验证 `0.2.2-rc.5` 与 `0.3.0-rc.4` 两代内核接口。后者是候选版，运行 npm 版需要 Node.js `^24.22.3 || >=26.13.1`。模型目录、轮次大纲与 Team 开关按宿主能力探测。详见 [兼容性与验证范围](docs/09-compatibility.md)。
+- **DSH 版本**。v3.7.0 已在 DSH Web 上验证 `0.2.2-rc.5` 与 `0.3.0-rc.4` 两代内核接口。后者是候选版，运行 npm 版需要 Node.js `^24.22.3 || >=26.13.1`。模型目录、轮次大纲与 Team 开关按宿主能力探测。详见 [兼容性与验证范围](docs/09-compatibility.md)。
 - **可选用量插件**。按需加载宿主已安装的 `dsh-codex-connect`。请根据宿主版本选择兼容的连接器。目前仅活动账号提供真实额度。
 - **平台（App）**：Android 7.0+ 全品牌（渲染 Impeller 自动回退；实测小米 17 Pro Max）；**iOS 未开发**（开发者无苹果设备，Dart 代码已平台无关，欢迎社区贡献，见 docs/09 §4）
 - **平台（桌面）**：Windows/macOS；命令行 dsh web 与桌面端均支持（纯 headless 形态插件静默无操作）
@@ -217,7 +219,7 @@ pushUrls:
 
 ## 版本与兼容
 
-- **版本号统一**：App 版本 = 插件版本 = git tag（如 `v3.6.0` 对应 App `3.6.0+39` 和插件 `3.6.0`）。[GitHub Releases](https://github.com/201222-L/dsh-mobile-remote/releases) 提供 Android 安装包 `DSH-Remote-vX.Y.Z.apk`、电脑插件包 `dsh-mobile-remote-X.Y.Z.tgz` 和签名清单 `release-manifest.json`。
+- **版本号统一**：App 版本 = 插件版本 = git tag（如 `v3.7.0` 对应 App `3.7.0+40` 和插件 `3.7.0`）。[GitHub Releases](https://github.com/201222-L/dsh-mobile-remote/releases) 提供 Android 安装包 `DSH-Remote-vX.Y.Z.apk`、电脑插件包 `dsh-mobile-remote-X.Y.Z.tgz` 和签名清单 `release-manifest.json`。
 - **版本差矩阵**（一句话：谁旧谁吃亏，但都不崩）：
 
 | 组合 | 结果 |
@@ -227,7 +229,7 @@ pushUrls:
 | App 新 + 插件旧 | ✅ 老功能正常，新功能提示升级 |
 | 破坏性变更 | ❌ 禁止——已发布接口只加字段（docs/08 约定） |
 
-- 插件源码按 git tag 锁定版本：`"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.6.0"`（不带 `#` 取最新）。
+- 插件源码按 git tag 锁定版本：`"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.7.0"`（不带 `#` 取最新）。
 - 实际配对可在 App **设置 → 关于 → 版本**（`App vX · 插件 vY`）或环境诊断页对照。
 
 ## 文档
