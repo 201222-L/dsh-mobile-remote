@@ -25,13 +25,9 @@
 | **DSH 0.2.3-alpha.4 端点迁移** | 上游把 `session/modelCatalog` 改名为 `models/catalog`（`0.2.3-alpha.4` 起旧名被删）。插件按 **ADR 0017** 以「候选序列 + 探测回退」适配：`session.models` 依次尝试 `session/modelCatalog`（旧名优先）与 `models/catalog`，**只有** `gateway/invocation-unavailable` 才换下一个候选，进程内只缓存正解。已核对的三代宿主端点表：`0.2.2-rc.5`（158 条，旧名）、`0.2.3-alpha.3`（167 条，旧名）、`0.2.3-alpha.4`（168 条，新名），夹具 `test/fixtures/host-endpoints.json` 与 `test/host-compat-023-*` 在 `node --test` 里钉住「每代宿主每个候选序列至少有一个端点存在」。离线契约覆盖，真宿主端到端未在本仓库 CI 覆盖（需 Node `^24.22.3 \|\| >=26.13.1`）。 |
 | **移动端路由准入（`webServer.register` 的 `auth`）** | DSH `0.2.3` 起命名路由的默认准入门槛是 `required`，手机端没有浏览器 Cookie/Peer，`/m/api/*` 与 `/m/qr.png` 会在宿主层被 401（纯文本 `unauthorized`，不是插件的 JSON 错误）。插件给这两条路由显式声明 `auth: "anonymous"`，准入交回插件自身（Host 白名单 / 访问口令 / 跨站校验 / 登录限流 / `qr.png` 回环围栏全不变）；`0.2.2-rc.5` 的 `register()` 只做 `Map.set`、忽略该字段，旧宿主行为不变 |
 
-**声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <0.3.0 || >=0.2.0-0 <0.2.0 || >=0.2.1-0 <0.2.1 || >=0.2.2-0 <0.2.2 || >=0.2.3-0 <0.2.3`。宿主 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility()` 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 判定（**prerelease 参与比较**），因此该范围同时覆盖 `0.1.x`、`0.2.0-rc.*`、`0.2.x` 正式版与 `0.2.3-alpha/rc.*` 预发布，而 `0.3.0+` 会被判为不兼容。上界**只用于声明可安装边界**，功能路径仍按能力探测（ADR 0017），不按版本号做功能门禁。
+**安装兼容范围**由 package.json 的四个 DSH peer 与锁文件共同声明。npm 解析预发布版本需要显式区间，因此保留 0.2.0 至 0.2.3 各自的预发布分支，另加 `>=0.3.0-0 <0.3.0`。宿主加载器启用 `includePrerelease`。两种模式均接受 0.2.2-rc.5、0.2.3-alpha.4 和 0.3.0-rc.4，均以 `<=0.3.0` 为上界，拒绝 0.3.1 及其预发布版。版本范围只决定安装资格，具体功能按能力探测。
 
-注意两条判定通道语义不同：npm / pnpm 安装期的 peer 解析用默认 semver 语义，**预发布宿主必须在范围里显式出现**，所以每个 `0.2.N` 都带一条 `>=0.2.N-0 <0.2.N` 分支（运行时判定才开 `includePrerelease`）。`0.2.3-0` 分支就是为此而加：`0.2.3-alpha.3/alpha.4` 只被这条分支覆盖，裸 `<0.3.0` 上界不认预发布版本。
-
-本插件**不声明 `engines.node`**：DSH `0.2.3` 起要求 Node `>=24.22.3`，Node 版本过低时不会在 `npm install` 阶段被拦，而是由宿主启动时自己报错。
-
-**移动端路由准入（`auth`）**：DSH `0.2.3` 给 `webServer.register()` 的命名路由加了准入门槛，默认值是 `required`——`dsh-host-webserver` 的 `authPolicy(auth, request)` 在 `auth` 缺省时返回 `"required"`，随后按准入结论放行或直接回 401（纯文本 `unauthorized`，插件的 handler 根本不会被调用）。手机 App 不带浏览器 Cookie/Peer，因此本插件的两条路由（`/m/api` 前缀、`/m/qr.png` 精确，`path` 配置可改前缀）**显式声明 `auth: "anonymous"`**：DSH 层不再要求浏览器身份，准入由插件自己把关——Host 白名单（含 `trustedHosts`）、访问口令 + 登录限流、非 GET/HEAD 的跨站校验、`qr.png` 的 loopback 门禁全部保留。`0.2.2-rc.5` 的 `register()` 只是 `Map.set`、忽略该字段，所以对旧宿主既无行为变化、也不会报错。
+DSH 0.3.0-rc.4 的 npm 包要求 Node.js `^24.22.3 || >=26.13.1`。桌面版使用随包提供的运行时。
 
 **快速自检**：手机 App → 设置 → 环境诊断。`services` 一节列出每个内核服务是否存在；**v3.1.3+ 看 `checks.approvalMode`**（生效策略）与 **`checks.remoteEvents`**（`true` = `$events` 双端呈现通道就绪，`false` = both 降级 mobile 或配置即 mobile/desktop）；`notes` 说明当前审批策略实际语义与**任何非全绿的宿主能力**。
 
@@ -58,7 +54,7 @@
 | `sessions` | 会话列表/touch/创建/停止 | 硬依赖（内核核心） | 移动端会话功能不可用 |
 | `agents` | 会话创建、状态 | 硬依赖（内核核心） | 同上 |
 | `workspaceRegistry` | 工作区列表、会话归档（与 PC 端同一份状态） | 软依赖 | 归档/工作区筛选不可用；App 回退为 cwd 前缀分组（旧版兼容路径） |
-| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断 |
+| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`）与 `agentTeam`（团队开关） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」，不按宿主机版本推断。形状探测：0.2.x 读公开的 `registrations.has(key)`；0.3.0 起该字段收成私有 `viewCells`（条目 `{def,cells,refs}`，只认 `Number.isSafeInteger(refs) && refs > 0`），两者都缺或读取抛错才判 false |
 | `agentTeams` + `agentTeam` 投影（0.2.1-rc.2+） | 智能体团队模式读写（PC 端模型菜单同款开关，v3.4） | 可选 | **服务或投影缺一即视为不支持**：`capabilities.teamMode.supported=false`、`config.teamMode=null`，App 隐藏开关；其余功能不受影响。子代理会话（`header.origin === "subagent"`）不下发，App 按 `origin` 二次校验；fork 是新的根，照常可切换 |
 | `messageFeedback` | 消息 👍/👎（与 PC 端同一份） | 软依赖 | 反馈菜单隐藏/报错 |
 | `approval` | 权限策略读取（`setPolicy` 仅当存在时调用） | 可选 | 跳过策略写入 |

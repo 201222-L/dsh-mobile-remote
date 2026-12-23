@@ -2023,7 +2023,7 @@ retry-after: 5
 { "teamMode": { "supported": true, "readable": true, "writable": true } }
 ```
 
-- `readable` = 宿主注册了 `agentTeam` 会话投影（`sessionProjections.registrations.has("agentTeam")`）；
+- `readable` = 宿主注册了 `agentTeam` 会话投影（**活动的投影注册**）。0.2.x 读公开的 `sessionProjections.registrations.has(key)`；0.3.0 起改为私有 `viewCells`（条目 `{def,cells,refs}`，只认数值正计数），插件按形状探测、不按版本门禁；字段级细节与降级规则见[兼容性说明 §2.1](09-compatibility.md)；
 - `writable` = 宿主存在 `ctx.agentTeams.setEnabled`；
 - `supported = readable && writable`。**只有一边时 `supported=false`**：只有投影读不到就点不动，只有服务读不到当前值，都会让 App 渲染假开关。
 - 旧插件不下发该键 → 新 App 一律隐藏入口（不按插件版本号推断）。
