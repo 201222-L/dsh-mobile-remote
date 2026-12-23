@@ -24,6 +24,7 @@ import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
 import '../fmt.dart';
+import 'host_settings_screen.dart';
 import 'sheets.dart';
 import 'providers_screen.dart';
 import 'usage_screen.dart';
@@ -1726,6 +1727,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ]),
         _appearanceCard(),
+        // 电脑端设置（只读）：固定白名单 + 全链脱敏；本页不修改任何配置。
+        // 旧宿主无该端点时仍显示入口，点进去整页降级说明（不隐藏入口）。
+        _card(L10n.t('电脑端设置', 'Computer settings'), [
+          _row(
+            key: const Key('settings-host-settings'),
+            leading: const Icon(Icons.dns_outlined),
+            title: L10n.t('电脑端设置（只读）', 'Computer settings (read-only)'),
+            // 副行保持单行：设置页是单列长列表，副行换行会把下方分组推离视口。
+            sub: L10n.t(
+              '只读查看当前电脑的 DSH 设置',
+              'View this computer\'s DSH settings (read-only)',
+            ),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => HostSettingsScreen(store: widget.store),
+              ),
+            ),
+          ),
+        ]),
         _card(L10n.t('显示', 'Display'), [
           _row(
             leading: const Icon(Icons.tab_outlined),

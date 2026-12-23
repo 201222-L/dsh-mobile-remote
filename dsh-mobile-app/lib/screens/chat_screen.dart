@@ -15,6 +15,8 @@ import 'package:path_provider/path_provider.dart';
 
 import '../toast.dart';
 import '../api.dart';
+import '../context_stats.dart';
+import '../widgets/context_stats_sheet.dart';
 import '../chat_copy.dart';
 import '../download.dart';
 import '../download_error.dart';
@@ -1141,8 +1143,22 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _sending = false;
   String? _title;
   Map<String, dynamic> _usage = {};
+
+  /// issue #158：当前会话的上下文四量统计（null = 尚未加载或旧宿主不支持）。
+  ContextStatsSnapshot? _contextStats;
+  bool _contextStatsUnsupported = false;
+  int _contextStatsRequest = 0;
+
+  /// 上下文抽屉的**独立世代**：每次打开自增。
+  ///
+  /// 只比较会话 id 不够（A→B→A 会重新相等、pop 动画期间 sheet 仍存活），
+  /// 世代能让"旧 sheet 的迟到回调"永久失效。
+  int _contextSheetGeneration = 0;
   bool _usageLoaded = false;
   int _usageVersion = 0;
+
+  /// `/usage` 最近一次成功采集时间（旧宿主回退时抽屉据此显示采集时间）。
+  DateTime? _usageUpdatedAt;
   int _usageRequest = 0;
   Timer? _draftTimer; // 流式草稿节流刷新（chunk 合并，避免每帧全量重建）
   int _lastLoggedCount = -1; // 排障：itemCount 变化时打日志
@@ -1264,6 +1280,20 @@ class _ChatScreenState extends State<ChatScreen> {
         _mySessionId != null &&
         currentSession != _mySessionId) {
       _clearImageConsentState();
+      // issue #185 审查 P2：同一 State 被复用于新会话时，必须立刻丢弃旧会话的
+      // 上下文统计快照，并递增请求世代使在途回应/抽屉回调失效。
+      // 注意本函数可能在档位未变时提前 return，所以不能只在 didChangeDependencies 做。
+      _contextStats = null;
+      _contextStatsUnsupported = false;
+      _contextStatsRequest += 1;
+      _contextSheetGeneration += 1; // 旧 sheet 回调立即失效
+      // `/usage` 也是按会话的数据：换会话后旧值不得参与圆环回退，
+      // 否则旧会话的 pressureTokens 会冒充新会话的占用。
+      _usage = {};
+      _usageLoaded = false;
+      _usageUpdatedAt = null;
+      _usageRequest += 1;
+      if (mounted) setState(() {});
     }
     if (_lastStepDisplayMode == store.stepDisplayMode &&
         _lastTurnFoldTiming == store.turnFoldTiming) {
@@ -1311,6 +1341,13 @@ class _ChatScreenState extends State<ChatScreen> {
     if (current != null && _mySessionId != null && current != _mySessionId) {
       _mySessionId = current;
       _clearImageConsentState();
+      // issue #185 审查 P2：换会话必须立刻丢弃旧会话的上下文统计快照，
+      // 否则新会话请求失败/延迟时会显示旧会话的占用与构成。
+      // 同时递增请求世代，使旧会话的在途回应与 sheet 回调一律失效。
+      _contextStats = null;
+      _contextStatsUnsupported = false;
+      _contextStatsRequest += 1;
+      _contextSheetGeneration += 1;
       // issue #123：identity 只含 turn/callId，跨会话可能撞名 → 换会话必须清空
       // （同一会话内的 reset/compaction 不清，交给存在性过滤）。
       _groupUserExpanded.clear();
@@ -2367,6 +2404,8 @@ class _ChatScreenState extends State<ChatScreen> {
       // 保证长会话首屏真正落底；ADR 0035 的顶对齐/高度规则不变。
       _requestInitialFollowAfterMount();
       _refreshUsage();
+      _contextStatsUnsupported = false;
+      unawaited(refreshContextStats());
       widget.store.refreshSessionConfig();
       if (!reset) _scheduleAutoFillFirstScreen();
       // issue #25 二期：会话打开后拉一次轮次大纲（能力缺失/读取失败都退回一期行为）。
@@ -3511,6 +3550,7 @@ class _ChatScreenState extends State<ChatScreen> {
         setState(() {
           _usage = u;
           _usageLoaded = true;
+          _usageUpdatedAt = DateTime.now();
         });
       }
     } catch (_) {}
@@ -3878,7 +3918,12 @@ class _ChatScreenState extends State<ChatScreen> {
     _onQueueAffectingEvent(ev.type);
     // v3.1.4（issue #13 排查建议 3）：轮次结束但本轮渲染不出任何回复条目 → 兜底补拉一次。
     // 触发场景：事件被任何一层（过滤/竞态/脏 seq）静默吞掉时，避免"只剩一条轮次结束分隔条"。
-    if (ev.type == 'turn/end') _maybeResyncAfterTurn();
+    if (ev.type == 'turn/end') {
+      _maybeResyncAfterTurn();
+      // 每轮结束刷新上下文投影（projected/breakdown/token 会随轮次变化），
+      // 使圆环与抽屉共享的 pressure 跟得上真实宿主。
+      unawaited(refreshContextStats());
+    }
     // 跟随态才收敛；阅读态/拖拽中由 owner 拒绝（§5.1/§5.2）。
     // 注意：turn/end 还会触发下一帧的「过程段自动收起」，同样算布局变化。
     return true;
@@ -6767,166 +6812,201 @@ class _ChatScreenState extends State<ChatScreen> {
                                 ? DshTheme.shadowDark
                                 : DshTheme.shadow,
                           ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
+                          child: Stack(
+                            clipBehavior: Clip.none,
                             children: [
-                              // 第一层：输入框（独占最宽）
-                              Row(
+                              Column(
+                                mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Expanded(
-                                    child: TextField(
-                                      controller: _inputCtrl,
-                                      minLines: 1,
-                                      maxLines: 4,
-                                      style: const TextStyle(fontSize: 14.5),
-                                      decoration: InputDecoration(
-                                        hintText: L10n.t(
-                                          '回复 agent…',
-                                          'Reply to agent…',
+                                  // 第一层：输入框（独占最宽）
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: TextField(
+                                          controller: _inputCtrl,
+                                          minLines: 1,
+                                          maxLines: 4,
+                                          style: const TextStyle(
+                                            fontSize: 14.5,
+                                          ),
+                                          decoration: InputDecoration(
+                                            hintText: L10n.t(
+                                              '回复 agent…',
+                                              'Reply to agent…',
+                                            ),
+                                            hintStyle: TextStyle(color: ink3),
+                                            filled: false,
+                                            border: InputBorder.none,
+                                            enabledBorder: InputBorder.none,
+                                            focusedBorder: InputBorder.none,
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                                  vertical: 8,
+                                                ),
+                                          ),
+                                          onSubmitted: (_) => _send(),
+                                          onTap: _refreshSlashToken,
                                         ),
-                                        hintStyle: TextStyle(color: ink3),
-                                        filled: false,
-                                        border: InputBorder.none,
-                                        enabledBorder: InputBorder.none,
-                                        focusedBorder: InputBorder.none,
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                              vertical: 8,
-                                            ),
                                       ),
-                                      onSubmitted: (_) => _send(),
-                                      onTap: _refreshSlashToken,
-                                    ),
+                                    ],
                                   ),
-                                ],
-                              ),
-                              const SizedBox(height: 8),
-                              // 第二层：⊕命令入口 + 模型/权限胶囊（省略显示）+ 排队发送 + 上下文圆环 + 发送
-                              Row(
-                                children: [
-                                  // v2.8.0：命令入口——浅灰圆 +（对齐 PC 端 command）
-                                  // v3.0.0 图像链路：⊕ = 更多（拍照 / 从相册选择 / 命令）
-                                  InkWell(
-                                    onTap: _showComposerMenu,
-                                    borderRadius: BorderRadius.circular(16),
-                                    child: Container(
-                                      width: 28,
-                                      height: 28,
-                                      decoration: BoxDecoration(
-                                        color: DshColors.line(context),
-                                        shape: BoxShape.circle,
-                                      ),
-                                      // v2.8.0 review(P2-3)：图标用 ink3 主题自适应（深色下不再黑压黑）
-                                      child: Icon(
-                                        Icons.add,
-                                        size: 17,
-                                        color: DshColors.ink3(context),
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  // 左侧弹性组：⊕ + 模型/权限（可收缩省略）+ 排队（固定）——
-                                  // 整体包 Expanded，剩余空间在组内消化；右侧圆环/发送在组外固定，永不挤出
-                                  Expanded(
-                                    child: Row(
-                                      children: [
-                                        // 模型胶囊：名称省略；Flexible 空间不足时收缩（省略号），充足时自然宽
-                                        Flexible(
-                                          child: _Pill(
-                                            label: _shortModel(
-                                              store.sessionConfig.model,
-                                            ),
-                                            onTap: () =>
-                                                showModelSheet(context, store),
+                                  const SizedBox(height: 8),
+                                  // 第二层：⊕命令入口 + 模型/权限胶囊（省略显示）+ 排队发送 + 上下文圆环 + 发送
+                                  Row(
+                                    children: [
+                                      // v2.8.0：命令入口——浅灰圆 +（对齐 PC 端 command）
+                                      // v3.0.0 图像链路：⊕ = 更多（拍照 / 从相册选择 / 命令）
+                                      InkWell(
+                                        onTap: _showComposerMenu,
+                                        borderRadius: BorderRadius.circular(16),
+                                        child: Container(
+                                          width: 28,
+                                          height: 28,
+                                          decoration: BoxDecoration(
+                                            color: DshColors.line(context),
+                                            shape: BoxShape.circle,
+                                          ),
+                                          // v2.8.0 review(P2-3)：图标用 ink3 主题自适应（深色下不再黑压黑）
+                                          child: Icon(
+                                            Icons.add,
+                                            size: 17,
+                                            color: DshColors.ink3(context),
                                           ),
                                         ),
-                                        const SizedBox(width: 6),
-                                        // 权限胶囊：同上
-                                        Flexible(
-                                          child: _Pill(
-                                            label: _shortPerm(
-                                              _permName(
-                                                store
-                                                    .sessionConfig
-                                                    .permissionPreset,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      // 左侧弹性组：⊕ + 模型/权限（可收缩省略）+ 排队（固定）——
+                                      // 整体包 Expanded，剩余空间在组内消化；右侧圆环/发送在组外固定，永不挤出
+                                      Expanded(
+                                        child: Row(
+                                          children: [
+                                            // 模型胶囊：名称省略；Flexible 空间不足时收缩（省略号），充足时自然宽
+                                            Flexible(
+                                              child: _Pill(
+                                                label: _shortModel(
+                                                  store.sessionConfig.model,
+                                                ),
+                                                onTap: () => showModelSheet(
+                                                  context,
+                                                  store,
+                                                ),
                                               ),
                                             ),
-                                            onTap: () =>
-                                                showPermSheet(context, store),
-                                          ),
+                                            const SizedBox(width: 6),
+                                            // 权限胶囊：同上
+                                            Flexible(
+                                              child: _Pill(
+                                                label: _shortPerm(
+                                                  _permName(
+                                                    store
+                                                        .sessionConfig
+                                                        .permissionPreset,
+                                                  ),
+                                                ),
+                                                onTap: () => showPermSheet(
+                                                  context,
+                                                  store,
+                                                ),
+                                              ),
+                                            ),
+                                            // 运行中且输入非空 → 「排队发送」胶囊（点击=普通发送，运行中自动排队）；
+                                            // 固定宽度（不参与收缩，始终完整显示）
+                                            if (_pageAgentStatus == 'running' &&
+                                                _inputCtrl.text
+                                                    .trim()
+                                                    .isNotEmpty) ...[
+                                              const SizedBox(width: 6),
+                                              _Pill(
+                                                label: L10n.t(
+                                                  '排队发送',
+                                                  'Queue send',
+                                                ),
+                                                onTap: () => _send(),
+                                              ),
+                                            ],
+                                          ],
                                         ),
-                                        // 运行中且输入非空 → 「排队发送」胶囊（点击=普通发送，运行中自动排队）；
-                                        // 固定宽度（不参与收缩，始终完整显示）
-                                        if (_pageAgentStatus == 'running' &&
-                                            _inputCtrl.text
-                                                .trim()
-                                                .isNotEmpty) ...[
-                                          const SizedBox(width: 6),
-                                          _Pill(
-                                            label: L10n.t('排队发送', 'Queue send'),
-                                            onTap: () => _send(),
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  // 上下文窗口占用圆环（对齐 PC 端；数据齐全时才显示）——组外固定
-                                  if (_contextRatio != null) ...[
-                                    _ContextRing(ratio: _contextRatio!),
-                                    const SizedBox(width: 8),
-                                  ],
-                                  // v2.7.2：发送按钮恢复原设计——运行中=停止（对齐 PC 端），空闲=发送；
-                                  // 长按=插队发送；运行中普通发送走「排队发送」胶囊——组外固定
-                                  GestureDetector(
-                                    onTap: _sending
-                                        ? null
-                                        : (_pageAgentStatus == 'running'
-                                              ? _stop
-                                              : _send),
-                                    onLongPress: _sending
-                                        ? null
-                                        : () => _send(null, 'steer'),
-                                    child: Container(
-                                      width: 32,
-                                      height: 32,
-                                      decoration: BoxDecoration(
-                                        color: brand,
-                                        borderRadius: BorderRadius.circular(9),
                                       ),
-                                      child: _pageAgentStatus == 'running'
-                                          ? Center(
-                                              child: Container(
-                                                width: 10,
-                                                height: 10,
-                                                decoration: BoxDecoration(
+                                      const SizedBox(width: 8),
+                                      // 上下文窗口占用视觉（对齐 PC 端）：数据齐全显示百分比，
+                                      // 缺数据时显示「上下文 --」。命中区由 composer Stack 的
+                                      // 44×44 覆盖层提供，避免把输入行撑到 44dp。
+                                      _buildContextStatsVisual(),
+                                      const SizedBox(width: 8),
+                                      // v2.7.2：发送按钮恢复原设计——运行中=停止（对齐 PC 端），空闲=发送；
+                                      // 长按=插队发送；运行中普通发送走「排队发送」胶囊——组外固定
+                                      GestureDetector(
+                                        onTap: _sending
+                                            ? null
+                                            : (_pageAgentStatus == 'running'
+                                                  ? _stop
+                                                  : _send),
+                                        onLongPress: _sending
+                                            ? null
+                                            : () => _send(null, 'steer'),
+                                        child: Container(
+                                          width: 32,
+                                          height: 32,
+                                          decoration: BoxDecoration(
+                                            color: brand,
+                                            borderRadius: BorderRadius.circular(
+                                              9,
+                                            ),
+                                          ),
+                                          child: _pageAgentStatus == 'running'
+                                              ? Center(
+                                                  child: Container(
+                                                    width: 10,
+                                                    height: 10,
+                                                    decoration: BoxDecoration(
+                                                      color: DshColors.onBrand(
+                                                        context,
+                                                      ),
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            2,
+                                                          ),
+                                                    ),
+                                                  ),
+                                                )
+                                              : _sending
+                                              ? SizedBox(
+                                                  width: 15,
+                                                  height: 15,
+                                                  child:
+                                                      CircularProgressIndicator(
+                                                        strokeWidth: 2,
+                                                        color:
+                                                            DshColors.onBrand(
+                                                              context,
+                                                            ),
+                                                      ),
+                                                )
+                                              : Icon(
+                                                  Icons.arrow_upward,
+                                                  size: 17,
                                                   color: DshColors.onBrand(
                                                     context,
                                                   ),
-                                                  borderRadius:
-                                                      BorderRadius.circular(2),
                                                 ),
-                                              ),
-                                            )
-                                          : _sending
-                                          ? SizedBox(
-                                              width: 15,
-                                              height: 15,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                                color: DshColors.onBrand(
-                                                  context,
-                                                ),
-                                              ),
-                                            )
-                                          : Icon(
-                                              Icons.arrow_upward,
-                                              size: 17,
-                                              color: DshColors.onBrand(context),
-                                            ),
-                                    ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ],
+                              ),
+                              // #185 复审：44×44 命中层必须挂在 composer 的 Stack 上。
+                              // Flutter 命中测试不越过父容器边界——挂在 44×32 的壳里
+                              // 靠溢出提供命中区时，实际只有中间 44×32 可点。
+                              // right=40 = 圆环与发送键的 8dp 间距 + 发送键 32dp（实测），
+                              // 与 44dp 宽的圆环视觉左右对齐；bottom:0 贴内容下缘，
+                              // 因此不参与布局、不撑高 32dp 的输入行。
+                              Positioned(
+                                right: 40,
+                                bottom: 0,
+                                width: 44,
+                                height: 44,
+                                child: _buildContextStatsHitTarget(),
                               ),
                             ],
                           ),
@@ -7654,17 +7734,143 @@ class _ChatScreenState extends State<ChatScreen> {
   /// 上下文窗口来自服务端 usage 接口（request/context 事件捕获，与 PC 端圆环同源）。
   /// 口径与 PC 端一致：最近一次请求的 prompt 侧 token（pressureTokens），
   /// 而非历史累计总量（旧版服务端无该字段时回退累计和）。
-  double? get _contextRatio {
-    if (_usage.isEmpty) return null;
+  /// issue #158：打开上下文三 Tab 抽屉。会话 id 在打开时绑定；切会话由抽屉监听关闭。
+  void _openContextStats() {
+    final sid = _mySessionId ?? widget.store.sessionId;
+    if (sid == null || sid.isEmpty) return;
+    final sheetGeneration = ++_contextSheetGeneration;
+    showContextStatsSheet(
+      context,
+      api: _api,
+      store: widget.store,
+      sessionId: sid,
+      model: widget.store.sessionConfig.model ?? '',
+      fallbackUsage: Map<String, dynamic>.from(_usage),
+      fallbackCapturedAt: _usageUpdatedAt,
+      initialSnapshot: _contextStats,
+      onSnapshot: (snapshot) {
+        // issue #185 审查 P2：抽屉回调必须校验会话与世代。
+        // 抽屉可能比一次会话切换活得更久（切换发生在抽屉打开期间），
+        // 迟到的回调不得把旧会话快照写进新会话。
+        // 三重校验（审查 P2）：
+        //   1. 世代：被更新的 sheet 打开过 → 本回调永久失效（覆盖 A→B→A）；
+        //   2. store 当前会话：不依赖 _mySessionId 是否已同步（覆盖 pop 动画期间
+        //      与 _mySessionId 尚未更新的窗口）；
+        //   3. 绑定会话：抽屉自己绑的 sid。
+        if (!mounted) return;
+        if (sheetGeneration != _contextSheetGeneration) return;
+        if (widget.store.sessionId != sid) return;
+        if (_mySessionId != sid) return;
+        setState(() => _contextStats = snapshot);
+      },
+    );
+  }
+
+  /// issue #158：拉取上下文四量统计。旧宿主无该端点 → 标记不支持并静默回退。
+  Future<void> refreshContextStats() async {
+    final id = _mySessionId ?? widget.store.sessionId;
+    if (id == null || id.isEmpty) return;
+    // 已确认旧宿主且没有旧快照：无需每轮重复 404；重进会话时会重置该标记。
+    if (_contextStatsUnsupported && _contextStats == null) return;
+    final request = ++_contextStatsRequest;
+    final generation = _loadGeneration;
+    try {
+      final snapshot = await _api.contextStats(id);
+      if (!mounted ||
+          request != _contextStatsRequest ||
+          generation != _loadGeneration ||
+          id != _mySessionId) {
+        return;
+      }
+      // 空投影不改变任何视觉（圆环仍显示未知）；跳过这次 setState，
+      // 避免在滚动/布局关键帧上无意义重建。
+      if (snapshot.isEmpty && _contextStats == null) {
+        _contextStatsUnsupported = false;
+        return;
+      }
+      setState(() {
+        _contextStats = snapshot;
+        _contextStatsUnsupported = false;
+      });
+    } catch (e) {
+      if (!mounted || request != _contextStatsRequest) return;
+      // 旧宿主/端点缺失：圆环继续回退 /usage 的 pressureTokens；
+      // 其他失败保留旧快照，等下次轮末再试，不永久标记 unsupported。
+      final unsupported =
+          e is ApiException && (e.status == 404 || e.code == 'not-found');
+      if (unsupported) setState(() => _contextStatsUnsupported = true);
+    }
+  }
+
+  /// 输入区上下文视觉（32dp 行高内保持 44dp 宽占位）。
+  ///
+  /// 命中区**不在这里**：composer 行高固定 32dp，而 44×44 的命中层若挂在这个
+  /// 44×32 的盒子里，溢出部分不会被 Flutter 命中测试认领（命中测试不越过父容器
+  /// 边界）。命中层由 composer 的 `Stack(clipBehavior: Clip.none)` 覆盖层提供，
+  /// 见 `_buildContextStatsHitTarget()`。
+  Widget _buildContextStatsVisual() {
+    final percent = _ringPressure?.effectivePercent;
+    final ink3 = DshColors.ink3(context);
+    return ExcludeSemantics(
+      child: SizedBox(
+        key: const ValueKey<String>('context-stats-visual'),
+        width: 44,
+        height: 32,
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: percent == null
+                ? Text(
+                    L10n.t('上下文 --', 'Context --'),
+                    key: const ValueKey<String>('context-stats-unknown'),
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w600,
+                      color: ink3,
+                    ),
+                  )
+                : _ContextRing(ratio: percent / 100),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 覆盖在圆环视觉上的 44×44 命中区（不改变 composer 行高）。
+  Widget _buildContextStatsHitTarget() {
+    final percent = _ringPressure?.effectivePercent;
+    final label = percent != null
+        ? L10n.t(
+            '上下文用量 $percent%，点按查看明细',
+            'Context usage $percent%, tap for details',
+          )
+        : L10n.t('上下文用量未知，点按查看明细', 'Context usage unknown, tap for details');
+    return Semantics(
+      key: const ValueKey<String>('context-stats-trigger'),
+      button: true,
+      label: label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _openContextStats,
+        child: const SizedBox.expand(),
+      ),
+    );
+  }
+
+  /// 环与抽屉共享的占用来源：新宿主走 `context-stats` 的 pressure（projected 优先）；
+  /// 旧宿主只用 `/usage` 的 `pressureTokens`。
+  /// **绝不回退会话累计 input/cache 之和**——累计量会随对话增长、反复超过窗口，
+  /// 把圆环恒定显示成 100%，与抽屉的真实占用不一致。
+  ContextPressureStats? get _ringPressure {
+    final fromStats = _contextStats?.pressure;
+    if (fromStats != null) return fromStats;
     final window = (_usage['contextWindow'] as num?)?.toInt();
-    if (window == null || window <= 0) return null;
-    final used =
-        (_usage['pressureTokens'] as num?)?.toDouble() ??
-        ((_usage['inputTokens'] as num?)?.toDouble() ?? 0) +
-            ((_usage['cacheReadTokens'] as num?)?.toDouble() ?? 0) +
-            ((_usage['cacheWriteTokens'] as num?)?.toDouble() ?? 0);
-    if (used <= 0) return null;
-    return (used / window).clamp(0.0, 1.0);
+    final pressure = (_usage['pressureTokens'] as num?)?.toInt();
+    if (window == null && pressure == null) return null;
+    return ContextPressureStats(
+      pressureTokens: pressure,
+      contextWindow: window,
+    );
   }
 
   /// v3.0.0 图像链路：事件摘要/无损详情里的图片元数据 [{attachmentId, mediaType, width?, height?}]。
