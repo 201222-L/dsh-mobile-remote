@@ -1794,7 +1794,7 @@ Range / 条件请求语义：
 2. **cwd 内无需授权**：目标路径（词法归一后）在会话 cwd 内时直接走 fd 校验，旧 App 行为不变。
 3. **cwd 外必须授权**：`..` 逃逸、其它工作区、绝对路径越界一律视为 cwd 外，未带 `consentId` → `403 consent-required`。授权只解除「cwd 外」这一道限制，不绕过类型/大小/像素/fd 校验。
 4. **真实 fd 校验（fail-closed）**：Linux 上以 `O_NOFOLLOW` 打开文件，再用 `/proc/self/fd/<fd>` 读出实际路径复检：无 consent 时实际路径必须仍落在 cwd real 与某个登记工作区根内；实际文件名扩展名必须仍是期望图片类型。open 报 `ELOOP` / `EACCES` / `EPERM` 或实际路径逃逸 → `403 path-outside-workspace`。
-5. **平台门禁**：非 Linux、无 `O_NOFOLLOW`、无 procfs（Windows / macOS）→ `501 image-verification-unavailable`，**不退化为 realpath→stat→read**（那会重新引入 TOCTOU）。测试对 Windows/macOS 有 501 平台门禁用例，不伪造 200。
+5. Windows 本地盘通过 `CreateFileW` 拒绝末级重解析点，按 `GetFinalPathNameByHandleW` 校验后用同一句柄读取。macOS 使用 `O_NOFOLLOW` 和 `F_GETPATH`。两者按需加载可选依赖 `koffi`。缺少绑定或无法验证路径时返回 `501 image-verification-unavailable`。申请授权也使用相同校验。
 6. **只接受普通文件**：目录 / FIFO / socket / 设备 / 空文件 / 读空 → `404 image-not-found`。
 
 **响应 200 / 304**
@@ -1867,11 +1867,11 @@ connection: close
 | 413 | `image-too-large` | 字节 > 8 MiB，或宽/高 > 8192，或像素总数 > 40,000,000 |
 | 415 | `unsupported-image-type` | 扩展名不在白名单、magic 与扩展名不符、图片头解析失败 |
 | 415 | `unsupported-image-symlink` | consent 阶段目标末级是符号链接 |
-| 501 | `image-verification-unavailable` | 平台无法做 fd 校验（非 Linux / 无 `O_NOFOLLOW` / 无 procfs），fail-closed |
+| 501 | `image-verification-unavailable` | 平台无法做 fd 校验（缺少平台支持或原生绑定），fail-closed |
 
 > 错误体统一 `{ "error": string, "detail"?: string }`，**不泄露**主机绝对路径（含进程 cwd）。
 
-> 验证：`test/workspace-image.test.mjs`（合法 PNG/JPEG、相对/绝对路径、HEAD/304、目录逃逸与 symlink → 403、类型/大小/像素限制、consent 的 once / session-directory / 过期 / 跨会话 / 伪造、consent 不绕过限制、非 Linux 501 平台门禁）。
+> 验证：`test/workspace-image.test.mjs`（合法 PNG/JPEG、相对/绝对路径、HEAD/304、目录逃逸与 symlink → 403、类型/大小/像素限制、consent 的 once / session-directory / 过期 / 跨会话 / 伪造、consent 不绕过限制、跨平台句柄校验及 501 降级）。
 
 ### 6.26 GET|POST /m/api/git/graph（双传输 + 全部分支模式）
 

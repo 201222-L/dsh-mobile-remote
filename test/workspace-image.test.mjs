@@ -21,19 +21,8 @@ const CONFIG = {
 };
 
 // 1x1 PNG（带合法 CRC），用于真实解码前嗅探/尺寸路径。
-// 真实 fd 校验依赖 Linux /proc/self/fd + O_NOFOLLOW；Windows/macOS 端点在
-// open 前 fail-closed 501。平台无关的注入 fs 用例仍全平台运行。
-const LINUX_FD_VERIFICATION = process.platform === "linux";
-
-// 端点级 200/415 断言必须真的读到字节，也就必须通过上面的 fd 校验；非 Linux 端点
-// 在 open 之前就 501（平台契约，不得伪造 200），这些断言在那里没有可执行对象。
-// 因此显式带理由跳过，而不是静默 `return`——审查者一眼能看出「不是删了覆盖」：
-// 判定逻辑本身由文件末尾 `resolveSupportedImageType` 用例在**所有平台**覆盖，
-// Linux 上的 200 正例 / 415 负例也一条不少地继续运行。
-const LINUX_HTTP_IMAGE_SKIP = LINUX_FD_VERIFICATION
-	? false
-	: "非 Linux：GET /workspace-image 按设计 501 image-verification-unavailable（依赖 O_NOFOLLOW + /proc/self/fd），"
-		+ "端点级的 content-type=200 与字节级 415 断言无执行对象；判定逻辑见末尾 resolveSupportedImageType 跨平台用例";
+const FD_VERIFICATION = ["linux", "win32", "darwin"].includes(process.platform);
+const HTTP_IMAGE_SKIP = !FD_VERIFICATION;
 
 const PNG_1X1 = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMBAF9Z2ZkAAAAASUVORK5CYII=",
@@ -136,7 +125,7 @@ function workspace() {
 	return { root, cwd };
 }
 
-test("GET /workspace-image：合法 PNG（相对/绝对）→ 200 + 类型/缓存/ETag；HEAD/304", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("GET /workspace-image：合法 PNG（相对/绝对）→ 200 + 类型/缓存/ETag；HEAD/304", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -162,7 +151,7 @@ test("GET /workspace-image：合法 PNG（相对/绝对）→ 200 + 类型/缓�
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("GET /workspace-image：目录逃逸 / 绝对路径越界 / symlink 逃逸 → 403", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("GET /workspace-image：目录逃逸 / 绝对路径越界 / symlink 逃逸 → 403", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -173,13 +162,17 @@ test("GET /workspace-image：目录逃逸 / 绝对路径越界 / symlink 逃逸 
 			assert.ok(!JSON.stringify(res.json).includes(root), "错误不得泄露主机路径");
 		}
 		mkdirSync(join(cwd, "linkdir"), { recursive: true });
-		symlinkSync(join(root, "outside.png"), join(cwd, "linkdir", "escape.png"));
-		const symlink = await request(h.route, `sessionId=s1&path=${encodeURIComponent("linkdir/escape.png")}`);
+		if (process.platform === "win32") {
+			symlinkSync(root, join(cwd, "linkdir", "junction"), "junction");
+		} else {
+			symlinkSync(join(root, "outside.png"), join(cwd, "linkdir", "escape.png"));
+		}
+		const symlink = await request(h.route, `sessionId=s1&path=${encodeURIComponent(process.platform === "win32" ? "linkdir/junction/outside.png" : "linkdir/escape.png")}`);
 		assert.equal(symlink.status, 403);
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("GET /workspace-image：非图片/扩展名与 magic 不符 → 415；缺文件/会话 → 4xx", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("GET /workspace-image：非图片/扩展名与 magic 不符 → 415；缺文件/会话 → 4xx", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -198,7 +191,7 @@ test("GET /workspace-image：非图片/扩展名与 magic 不符 → 415；缺�
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("GET /workspace-image：字节/像素/工作区授权限制", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("GET /workspace-image：字节/像素/工作区授权限制", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -283,7 +276,7 @@ function verify(fs, overrides = {}) {
 	});
 }
 
-test("openVerifiedWorkspaceImage：非 Linux / 无 O_NOFOLLOW / 无 procfs → 501 且不 open", () => {
+test("openVerifiedWorkspaceImage：无平台支持 / 无 O_NOFOLLOW / 无 procfs → 501 且不 open", () => {
 	for (const fs of [
 		fakeFs({ platform: "darwin" }),
 		fakeFs({ hasNoFollow: false }),
@@ -351,7 +344,7 @@ test("openVerifiedWorkspaceImage：成功读满 bytes 并 close；不在登记�
 });
 
 
-test("issue #98：工作区外无 consent → consent-required；once 授权后 200，换文件/换会话/伪造失效", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("issue #98：工作区外无 consent → consent-required；once 授权后 200，换文件/换会话/伪造失效", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -389,7 +382,7 @@ test("issue #98：工作区外无 consent → consent-required；once 授权后 
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("issue #98：session-directory 只授权图片所在目录；根目录/工作区根拒绝；过期失效", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("issue #98：session-directory 只授权图片所在目录；根目录/工作区根拒绝；过期失效", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd, consentTtlMs: 60 });
 	try {
@@ -429,7 +422,7 @@ test("issue #98：session-directory 只授权图片所在目录；根目录/工�
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("issue #98：consent 不绕过类型/大小/像素限制；HEAD 复用授权；工作区内仍无需 consent", { skip: !LINUX_FD_VERIFICATION }, async () => {
+test("issue #98：consent 不绕过类型/大小/像素限制；HEAD 复用授权；工作区内仍无需 consent", { skip: !FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -454,7 +447,8 @@ test("issue #98：consent 不绕过类型/大小/像素限制；HEAD 复用授�
 
 		// P3：末级 symlink 在 consent 阶段就拒绝，避免授权后 GET 永远 403。
 		const link = join(root, "link.png");
-		symlinkSync(join(root, "outside.png"), link);
+		if (process.platform === "win32") symlinkSync(cwd, link, "junction");
+		else symlinkSync(join(root, "outside.png"), link);
 		const symlinkConsent = await request(
 			h.route,
 			"",
@@ -479,7 +473,7 @@ test("issue #98：consent 不绕过类型/大小/像素限制；HEAD 复用授�
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("非 Linux：GET /workspace-image 501 image-verification-unavailable（平台门禁，不伪造 200）", { skip: LINUX_FD_VERIFICATION }, async () => {
+test("无平台支持：GET /workspace-image 501 image-verification-unavailable（平台门禁，不伪造 200）", { skip: FD_VERIFICATION }, async () => {
 	const { root, cwd } = workspace();
 	const h = harness({ cwd });
 	try {
@@ -495,7 +489,7 @@ test("非 Linux：GET /workspace-image 501 image-verification-unavailable（平�
 // magic 嗅探的目的就是不信任扩展名。日常里 `.png` 里装 JPEG 极常见（截图工具、
 // 浏览器另存、下载重命名、IM 转存）。既已用 magic 确认是受支持图片，就不能再因为
 // 扩展名不符而拒绝——但扩展名白名单与"嗅探必须成功"这两道安全边界一条不降。
-test("内容嗅探：.png 装 JPEG / .jpg 装 PNG → 200 + 按内容声明类型（不 415）", { skip: LINUX_HTTP_IMAGE_SKIP }, async () => {
+test("内容嗅探：.png 装 JPEG / .jpg 装 PNG → 200 + 按内容声明类型（不 415）", { skip: HTTP_IMAGE_SKIP }, async () => {
 	const root = mkdtempSync(join(tmpdir(), "workspace-image-mismatch-"));
 	const cwd = join(root, "project");
 	mkdirSync(cwd, { recursive: true });
@@ -543,7 +537,7 @@ test("负例：扩展名不在白名单 → 415（读字节之前就拒绝，全
 	} finally { rmSync(root, { recursive: true, force: true }); h.clean(); }
 });
 
-test("负例：嗅探不出图片 → 仍 415（安全边界不降；需读字节 → 仅 Linux）", { skip: LINUX_HTTP_IMAGE_SKIP }, async () => {
+test("负例：嗅探不出图片 → 仍 415（安全边界不降；需读字节 → 实际句柄）", { skip: HTTP_IMAGE_SKIP }, async () => {
 	const root = mkdtempSync(join(tmpdir(), "workspace-image-mismatch-neg-"));
 	const cwd = join(root, "project");
 	mkdirSync(cwd, { recursive: true });
@@ -559,9 +553,6 @@ test("负例：嗅探不出图片 → 仍 415（安全边界不降；需读字�
 
 // ── 内容嗅探判定：跨平台单测（所有平台都运行）─────────────────────────────────
 //
-// 上面两条需要 fd 校验的端点用例在非 Linux 只能跳过（端点按设计 501），所以 PR #109
-// 引入的判定逻辑在这里逐条覆盖：扩展名白名单 → magic 嗅探 → 「以内容为准」。
-// 这是 Windows/macOS 上唯一能验证该逻辑的地方，删掉就等于非 Linux 平台零覆盖。
 const GIF_1X1 = Buffer.concat([Buffer.from("GIF89a"), Buffer.from([1, 0, 1, 0, 0, 0, 0, 0])]);
 const WEBP_1X1 = Buffer.concat([
 	Buffer.from("RIFF"), Buffer.from([0, 0, 0, 0]), Buffer.from("WEBPVP8 "), Buffer.alloc(8),
