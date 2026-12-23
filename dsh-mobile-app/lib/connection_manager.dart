@@ -348,6 +348,21 @@ class ConnectionManager {
     if (profile == null) {
       throw const ConnectionSwitchException('profile-not-found', '连接档案不存在');
     }
+    return _stageProfile(
+      profile,
+      allowInsecure: allowInsecure,
+      allowHostChange: allowHostChange,
+      tokenOverride: tokenOverride,
+    );
+  }
+
+  Future<StagedConnectionSwitch> _stageProfile(
+    ConnectionProfile profile, {
+    bool allowHostChange = false,
+    required bool allowInsecure,
+    String? tokenOverride,
+  }) async {
+    final nextGeneration = generation + 1;
     final token = tokenOverride ?? await credentials.readToken(profile.id);
     if (token == null || token.isEmpty) {
       throw const ConnectionSwitchException(
@@ -422,7 +437,7 @@ class ConnectionManager {
       token: token,
       hostId: resolvedHostId,
       instanceId: instanceId,
-      generation: generation + 1,
+      generation: nextGeneration,
       bootstrap: bootstrap,
     );
   }
@@ -1120,7 +1135,7 @@ class ConnectionManager {
     final secure = normalized.startsWith('https://');
     final current = active;
     if (current == null) {
-      final created = await addProfile(
+      await addProfile(
         displayName: _legacyName(normalized),
         baseUrl: normalized,
         token: token,
@@ -1129,14 +1144,8 @@ class ConnectionManager {
             ? ProfileTlsPolicy.https
             : ProfileTlsPolicy.httpPrivate,
         insecureConfirmed: !secure && allowInsecure,
-        switchNow: false,
+        switchNow: true,
       );
-      final staged = await stageSwitch(
-        created.id,
-        allowInsecure: allowInsecure,
-        tokenOverride: token,
-      );
-      await commitSwitch(staged);
       return;
     }
     final updated = current.copyWith(
@@ -1145,20 +1154,12 @@ class ConnectionManager {
       tlsPolicy: secure ? ProfileTlsPolicy.https : ProfileTlsPolicy.httpPrivate,
       insecureConfirmed: !secure && allowInsecure,
     );
-    // 先按新 token 探测，失败时旧档案/Api/token 完全不动；临时副本必须 finally 还原。
-    final index = profiles.indexWhere((p) => p.id == current.id);
-    final StagedConnectionSwitch staged;
-    try {
-      if (index >= 0) profiles[index] = updated;
-      staged = await stageSwitch(
-        current.id,
-        allowInsecure: allowInsecure,
-        tokenOverride: token,
-      );
-    } finally {
-      if (index >= 0) profiles[index] = current;
-    }
-    // token/profile 的持久化与回滚统一交给 commitSwitch，失败不覆盖旧 token。
+    // 先按新 token 探测，失败时旧档案/Api/token 完全不动。
+    final staged = await _stageProfile(
+      updated,
+      allowInsecure: allowInsecure,
+      tokenOverride: token,
+    );
     await commitSwitch(staged);
   }
 
@@ -1179,7 +1180,8 @@ class ConnectionManager {
     final normalized = Api.forProbe(baseUrl, '').baseUrl;
     final path = Api.forProbe(baseUrl, '').path;
     final secure = normalized.startsWith('https://');
-    if (!oldProfile.baseUrls.contains(normalized) &&
+    if ((!oldProfile.baseUrls.contains(normalized) ||
+            oldProfile.path != path) &&
         (token == null || token.isEmpty)) {
       throw const ConnectionSwitchException('new-endpoint', '更换电脑地址时请重新输入口令');
     }
@@ -1202,18 +1204,11 @@ class ConnectionManager {
       tlsPolicy: secure ? ProfileTlsPolicy.https : ProfileTlsPolicy.httpPrivate,
       insecureConfirmed: !secure && allowInsecure,
     );
-    final index = profiles.indexWhere((p) => p.id == oldProfile.id);
-    final StagedConnectionSwitch staged;
-    try {
-      if (index >= 0) profiles[index] = updated;
-      staged = await stageSwitch(
-        oldProfile.id,
-        allowInsecure: allowInsecure,
-        tokenOverride: tokenValue,
-      );
-    } finally {
-      if (index >= 0) profiles[index] = oldProfile;
-    }
+    final staged = await _stageProfile(
+      updated,
+      allowInsecure: allowInsecure,
+      tokenOverride: tokenValue,
+    );
     await commitSwitch(staged);
   }
 

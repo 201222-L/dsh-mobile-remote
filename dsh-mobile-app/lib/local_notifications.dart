@@ -289,6 +289,7 @@ class LocalNotifier {
           if (row is! Map || row['key'] is! String || row['s'] is! String) {
             continue;
           }
+          if (row['scope'] != null && row['scope'] != ProfileNamespace.scope) continue;
           rows.add({
             'key': row['key'],
             'id': n.id,

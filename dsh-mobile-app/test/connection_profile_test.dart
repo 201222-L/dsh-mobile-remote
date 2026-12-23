@@ -627,6 +627,69 @@ void main() {
     expect(restarted.connectionStateError, isNotEmpty);
   });
 
+  test('首次配置连接失败应回滚档案，重启不会恢复失败的连接', () async {
+    SharedPreferences.setMockInitialValues({});
+    final creds = MemoryCredentialStore();
+    final manager = ConnectionManager(
+      api: Api(),
+      credentials: creds,
+      probeBootstrap: (_) async => throw StateError('offline'),
+    );
+    await manager.load();
+    await expectLater(
+      manager.connectManual(
+        baseUrl: 'https://offline.test',
+        token: 'new-token',
+      ),
+      throwsA(isA<ConnectionSwitchException>()),
+    );
+    expect(manager.profiles, isEmpty);
+    final restarted = ConnectionManager(api: Api(), credentials: creds);
+    await restarted.load();
+    expect(restarted.profiles, isEmpty);
+    expect(restarted.active, isNull);
+  });
+
+  test('迟到的目标探测不得覆盖期间已完成的切换', () async {
+    SharedPreferences.setMockInitialValues({});
+    final gate = Completer<void>();
+    final entered = Completer<void>();
+    final manager = ConnectionManager(
+      api: Api(),
+      credentials: MemoryCredentialStore(),
+      probeBootstrap: (api) async {
+        if (api.baseUrl.contains('slow')) {
+          entered.complete();
+          await gate.future;
+        }
+        return {
+          'plugin': {'hostId': api.baseUrl},
+        };
+      },
+    );
+    await manager.load();
+    final a = await manager.addProfile(
+      displayName: 'slow',
+      baseUrl: 'https://slow.test',
+      token: 'a',
+    );
+    final b = await manager.addProfile(
+      displayName: 'fast',
+      baseUrl: 'https://fast.test',
+      token: 'b',
+    );
+    final slow = manager.stageSwitch(a.id);
+    await entered.future;
+    await manager.commitSwitch(await manager.stageSwitch(b.id));
+    gate.complete();
+    await expectLater(
+      manager.commitSwitch(await slow),
+      throwsA(isA<ConnectionSwitchException>()),
+    );
+    expect(manager.active?.id, b.id);
+    expect(manager.api.token, 'b');
+  });
+
   test('connectManual probe 失败：旧档案 endpoint/token 不变', () async {
     SharedPreferences.setMockInitialValues({
       'dsh_mr_base': 'https://a.example.com/m',

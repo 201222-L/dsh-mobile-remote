@@ -1205,8 +1205,9 @@ class _ConnectionSheetState extends State<ConnectionSheet> {
   @override
   void initState() {
     super.initState();
-    if (api.baseUrl.isNotEmpty) _baseCtrl.text = api.baseUrl;
-    if (api.token.isNotEmpty) _tokenCtrl.text = api.token;
+    if (api.baseUrl.isNotEmpty) {
+      _baseCtrl.text = api.path == '/m' ? api.baseUrl : api.baseUrl + api.path;
+    }
     _baseCtrl.addListener(_onEndpointChanged);
     final securityError = widget.store.connections?.connectionStateError ?? '';
     if (securityError.isNotEmpty) {
