@@ -102,15 +102,7 @@ npx @deepseek-ai/dsh web
           host: 0.0.0.0
 ```
 
-> ⚠️ **不要覆盖 webserver 行**：桌面版（0.1.1-rc.2）webserver 强制回环（覆盖 host 直接报错），移动端用上方 LAN 桥；**web 版默认已是 `0.0.0.0:3080`，无需覆盖**——仅当你想改端口时才写覆盖行，且**必须写全必填字段**（`host` + `port`），否则启动报 `$port missing required value`（`--dump-config`/smoke 测不出来，只有真启动才暴露）。
-
-```yaml
-# 仅 web 版需要改端口时适用：覆盖 webserver 行必须写全字段！
-- id: webserver
-  config:
-    host: 0.0.0.0
-    port: 3080
-```
+桌面版保持宿主回环监听，局域网访问使用上面的 LAN 桥。桥需要至少 16 个字符的随机口令。DSH Web 0.3.0-rc.4 的 `--host` 要求指定本机实际 IP 地址，拒绝通配地址。仅在本机调试时可用 `dsh web --host 127.0.0.1 --port 3080 --no-open`。使用 LAN 桥时，桥和宿主必须选择互不冲突的端口。
 
 ## 配置（cordis.patch.yml）
 
@@ -120,7 +112,7 @@ npx @deepseek-ai/dsh web
       name: dsh-mobile-remote
       config:
         path: /m
-        authToken: <访问口令，留空=关闭认证>
+        authToken: <访问口令，留空仅允许本机访问>
         pushUrls: []   # 见下方推送配置
         # pushContent: standard  # 默认 minimal：推送只含事件类型+会话短码（核心内容不外出）；standard 才含标题/详情
         # rateLimit: { maxFailures: 10, windowMs: 60000, blockMs: 60000 }  # 登录失败限流
@@ -213,7 +205,8 @@ pushUrls:
 
 ## 兼容性
 
-- **dsh 版本**：实测基线 **`0.2.2-rc.5`**（当前 npm `latest`，诊断 11 项服务全在、8 项宿主能力全 `ok`；`0.2.2-rc.2` 起 `AgentRegistry` 去掉 `roots()` 已适配，见 docs/09 §2.7）；v3.1.2/v3.1.3 基线为 **`0.1.2-rc.1` 服务包 = DSH Desktop v2.0.5**（approval/request 瀑布 answerer、`$events` 远程事件双端审批、RPC 网关直通、桌面浏览器门禁适配）；v3.0.0–v3.1.1 基线 **`0.1.1-rc.2` = DSH Desktop v2.0.2**（`commands.execute` 四参、桌面版强制回环 → LAN 桥）。更低版本按功能降级，服务依赖与降级行为详见 **[docs/09-compatibility.md](docs/09-compatibility.md)**
+- **DSH 版本**。开发分支覆盖 `0.2.2-rc.5` 与 `0.3.0-rc.4` 两代内核接口。后者是候选版，运行 npm 版需要 Node.js `^24.22.3 || >=26.13.1`。模型目录、轮次大纲与 Team 开关按宿主能力探测。详见 [兼容性与验证范围](docs/09-compatibility.md)。
+- **可选用量插件**。按需加载宿主已安装的 `dsh-codex-connect`。请根据宿主版本选择兼容的连接器。目前仅活动账号提供真实额度。
 - **平台（App）**：Android 7.0+ 全品牌（渲染 Impeller 自动回退；实测小米 17 Pro Max）；**iOS 未开发**（开发者无苹果设备，Dart 代码已平台无关，欢迎社区贡献，见 docs/09 §4）
 - **平台（桌面）**：Windows/macOS；命令行 dsh web 与桌面端均支持（纯 headless 形态插件静默无操作）
 - **个性化**：模型/权限/Agent 预设动态读取 PC 端真实目录，用户自定义自动出现；自定义动作经 `mobileActions` 注册自动上架

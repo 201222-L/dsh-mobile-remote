@@ -6,7 +6,7 @@
 ## 1. 通用约定
 
 - **内容类型**：JSON API 一律 `application/json; charset=utf-8`；错误统一 `{ "error": string, "detail"?: string }`。
-- **鉴权**：`authToken` 配置为空 → 无鉴权；非空 → 除 `GET /m/api/qr-config`（仅 loopback）外，所有端点要求凭证。
+- **鉴权**：`authToken` 配置为空 → 仅允许回环来源，远程请求返回 `403 loopback-only`；非空 → 除 `GET /m/api/qr-config`（仅 loopback）外，所有端点要求凭证。
 - **凭证形式**（二选一，任一通过即可）：
   - 请求头：`X-Mobile-Token: <token>`（App 使用）
   - Cookie：`dsh_mobile_token=<token>`（兼容保留，无登录入口）
@@ -545,6 +545,8 @@
 
 ### 6.11b GET /m/api/diagnostics（宿主能力自检字段）
 
+`runtime.dshVersion` 为当前宿主安装清单中的内核版本。缺少清单或版本格式无效时返回空字符串，旧插件可缺省该字段。App 在环境诊断中显示该值，独立于插件版本。
+
 环境诊断在 `checks` 下提供宿主兼容自检（ADR 0017，**纯增量字段，旧 App 忽略即可**）：
 
 - `checks.hostCapabilities`：逐项三态 `ok` / `drift` / `missing`。`drift` = 能力语义漂移（服务在、调用不报错、成员形状或实参语义已变）。包含 `jobs.callerShape`、`jobs.eventsApi`、`settings.read`、`gateway.wireStream`、`gateway.eventsPeer`（issue #34，0.2.1 的进程内 Peer 来源）、`permissionPresets.apply`、`permissionPresets.catalog`、`workspaceRegistry.stateWrite`。
@@ -636,7 +638,7 @@
 请求: { "parentSessionId": "…", "childSessionId": "…" }
 响应: { "ok": true }
 ```
-- 映射内核 `subagent.interrupt`（payload `{ parentSessionId, childSessionId, mode: "continuable" }`）
+- 旧内核使用 `subagents/interruptByParent`。仅在网关明确报告端点缺失时，改用 `subagents/interruptByUser`。新接口只收 `childSessionId`，插件每次先从会话头或子代理目录核验父子关系，无法确认返回 `404 subagent-not-found`。
 
 **GET `/m/api/goal?sessionId=…`** — 当前目标（无目标返回 `{ "goal": null }`）
 ```json
