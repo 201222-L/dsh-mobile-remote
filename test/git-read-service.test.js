@@ -41,7 +41,7 @@ test("capabilities and repository are read-only and authorized only through a se
     const caps = await service.capabilitiesForSession('session-1');
     assert.equal(caps.available, true);
     assert.equal(caps.readOnly, true);
-    assert.deepEqual(caps.features, { repository: true, branches: true, graph: true, commit: true, worktree: true, preview: true, refsDetail: true, fileHistory: true });
+    assert.deepEqual(caps.features, { repository: true, branches: true, graph: true, commit: true, worktree: true, preview: true, refsDetail: true, fileHistory: true, tags: true });
     const repository = await service.repositoryForSession("session-1");
     assert.match(repository.repositoryId, /^repo_[A-Za-z0-9_-]+$/);
     assert.equal(repository.name, root.split("/").at(-1));
