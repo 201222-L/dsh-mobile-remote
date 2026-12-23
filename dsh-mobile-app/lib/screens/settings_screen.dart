@@ -1,4 +1,5 @@
 // 设置页（对齐网页端 settings screen）：连接/默认配置/账户/显示/关于
+import 'connection_profiles_screen.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -1589,6 +1590,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ],
             ),
           ),
+          if (store.connections != null)
+            _row(
+              leading: const Icon(Icons.devices_outlined),
+              title: L10n.t('我的电脑', 'My computers'),
+              sub: store.connections?.active?.displayName ?? '',
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showConnectionProfilesScreen(context, store),
+            ),
           _row(
             leading: const Icon(Icons.settings_outlined),
             title: L10n.t('重新配置连接', 'Reconfigure connection'),

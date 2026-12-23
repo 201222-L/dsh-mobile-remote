@@ -5,7 +5,11 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'api.dart';
+import 'api.dart' hide api;
+import 'api.dart' as defaults show api;
+import 'connection_manager.dart';
+import 'connection_profile.dart';
+import 'profile_namespace.dart';
 import 'attention.dart';
 import 'floating.dart';
 import 'git_models.dart';
@@ -23,6 +27,11 @@ String normalizeAgentStatus(Object? status) =>
     status == 'running' ? 'running' : 'idle';
 
 class AppStore extends ChangeNotifier {
+  AppStore({Api? apiClient}) : api = apiClient ?? defaults.api;
+  final Api api;
+  ConnectionManager? connections;
+  Future<void> Function()? onConnectionSwitched;
+  int _updateEpoch = 0;
   // ── 数据 ──
   String? sessionId; // 当前会话
   /// 当前会话是否是**子代理**会话（v3.4：团队模式只属于根会话）。
@@ -195,16 +204,18 @@ class AppStore extends ChangeNotifier {
 
   // ── v2.7：会话级输入草稿（返回/切会话后恢复） ──
   final Map<String, String> _drafts = {};
-  String draftOf(String sessionId) => _drafts[sessionId] ?? '';
+  String _draftKey(String sessionId) => ProfileNamespace.key('draft:$sessionId');
+  String draftOf(String sessionId) => _drafts[_draftKey(sessionId)] ?? '';
   void saveDraft(String sessionId, String text) {
+    final key = _draftKey(sessionId);
     if (text.isEmpty) {
-      _drafts.remove(sessionId);
+      _drafts.remove(key);
     } else {
-      _drafts[sessionId] = text;
+      _drafts[key] = text;
     }
   }
 
-  void clearDraft(String sessionId) => _drafts.remove(sessionId);
+  void clearDraft(String sessionId) => _drafts.remove(_draftKey(sessionId));
 
   // ── v2.7：会话任务视图（session/jobs 帧，与 PC 端同源） ──
   final Map<String, List<Map<String, dynamic>>> jobsBySession = {};
@@ -285,25 +296,28 @@ class AppStore extends ChangeNotifier {
 
   /// 把某会话的未读通知标为已读（S1：现在只有点单条才标已读，所以会积到几十条）。
   ///
-  /// 缓存只是加速手段，不是真源（issue #96）：点系统通知进会话时 App 可能刚从后台
-  /// 回来，缓存是旧的、不含这条通知——旧实现此时 `ids` 为空直接 return，一条都不标。
-  /// 现在缓存里找不到该会话的未读时，先重拉一次服务端再判定。
+  /// 缓存只是加速手段，不是真源（issue #96 / #205）：点系统通知进会话时 App 可能刚从
+  /// 后台回来，缓存是旧的。旧实现只在「缓存为空」或「缓存里没有该会话未读」时才重拉；
+  /// 缓存里只要留着该会话**一条旧未读**，`ids` 就非空 → 直接标旧 ID 返回 →
+  /// 后台期间新到的未读永远漏标。因此这里**每次进会话都先取权威列表**，
+  /// 不以缓存命中作为跳过依据；拉取结果带连接代次（profile/host/epoch/identity）守卫，
+  /// 代次变化时旧响应直接丢弃（与 #152/#207 的迟到帧同一判据）。
   Future<void> markSessionNotifsRead(String sessionId) async {
     try {
-      var items = notifs;
-      if (items.isEmpty) {
-        items = await api.notifications();
-        notifs = items;
+      final stamp = _hostReadStamp();
+      final items = await api.notifications();
+      if (!_hostReadStillCurrent(stamp)) {
+        // 请求期间连接已切换：这份列表属于上一个宿主，不得写缓存、不得据它标已读。
+        AppLog.instance.log(
+          '通知：进入会话 $sessionId 的权威列表已过期（连接代次变化），丢弃',
+        );
+        return;
       }
-      var ids = _unreadIdsOfSession(items, sessionId);
-      if (ids.isEmpty) {
-        // 缓存非空但没命中：可能是后台期间新到的通知，或重连前拿到的旧列表。
-        items = await api.notifications();
-        notifs = items;
-        ids = _unreadIdsOfSession(items, sessionId);
-      }
+      notifs = items;
+      final ids = _unreadIdsOfSession(items, sessionId);
       if (ids.isEmpty) return;
       await api.markNotifsRead(ids: ids);
+      if (!_hostReadStillCurrent(stamp)) return;
       AppLog.instance.log('通知：进入会话 $sessionId，标记 ${ids.length} 条已读');
       await refreshNotifs(notify: false);
     } catch (e) {
@@ -329,6 +343,7 @@ class AppStore extends ChangeNotifier {
   // 又把 retry 清零、每 2s 重连一次形成风暴。
   bool _sseBusy = false;
   bool _connecting = false;
+  String _profileScope = '';
 
   static const _kSession = 'dsh_mr_session';
   static const _kDark = 'dsh_mr_darkmode';
@@ -356,9 +371,45 @@ class AppStore extends ChangeNotifier {
   static const _kSkin = 'dsh_mr_skin';
   static const _kAppIcon = 'dsh_mr_app_icon';
 
+  /// #152 P1：旧未命名空间全局缓存**只一次性**迁移到确定的首个档案并写 marker。
+  /// 迁移完成后/其他档案绝不 fallback 到全局旧 key；失败不写 marker，下次重试。
+  Future<void> _migrateLegacyProfileCache(SharedPreferences prefs) async {
+    final manager = connections;
+    if (manager == null) return;
+    if (prefs.getBool(_kProfileCacheMigrated) == true) return;
+    final target = manager.profiles.isEmpty ? null : manager.profiles.first;
+    if (target == null) return;
+    final scope = '${target.id}:${target.hostId}';
+    try {
+      for (final base in _profileScopedKeys) {
+        final legacy = prefs.getString(base);
+        if (legacy == null) continue;
+        final scoped = '$base.$scope';
+        if (prefs.getString(scoped) == null) {
+          await prefs.setString(scoped, legacy);
+        }
+      }
+      // 全部写入成功后才删除旧 key 并写 marker；任何失败保留旧数据供下次迁移。
+      for (final base in _profileScopedKeys) {
+        await prefs.remove(base);
+      }
+      await prefs.setBool(_kProfileCacheMigrated, true);
+      await prefs.setString(_kProfileCacheTarget, target.id);
+    } catch (_) {
+      // 不冒充完成：不写 marker，不回退使用旧全局 key。
+    }
+  }
+
+  void attachConnections(ConnectionManager manager) {
+    connections = manager;
+    _profileScope = manager.profileScope;
+    ProfileNamespace.setScope(_profileScope);
+  }
+
   Future<void> loadPrefs() async {
     final prefs = await SharedPreferences.getInstance();
-    sessionId = prefs.getString(_kSession);
+    await _migrateLegacyProfileCache(prefs);
+    sessionId = prefs.getString(_scopedKey(_kSession));
     darkMode = prefs.getString(_kDark) ?? 'system';
     skin = DshSkin.fromId(prefs.getString(_kSkin));
     appIcon = prefs.getString(_kAppIcon) ?? 'default';
@@ -433,11 +484,11 @@ class AppStore extends ChangeNotifier {
         _defaultConversationActionOrder,
       );
     }
-    final savedWs = prefs.getString(_kWorkspace);
+    final savedWs = prefs.getString(_scopedKey(_kWorkspace));
     workspacePath = savedWs == null ? null : _normPath(savedWs);
     // 会话本地缓存：App 打开瞬间先显示上次的列表，后台静默刷新（解决"进去要等一会才有数据"）
     try {
-      final raw = prefs.getString(_kSessCache);
+      final raw = prefs.getString(_scopedKey(_kSessCache));
       if (raw != null && raw.isNotEmpty) {
         final list = jsonDecode(raw) as List;
         sessions = list
@@ -528,8 +579,38 @@ class AppStore extends ChangeNotifier {
   }
 
   /// 单值持久化（Phase 0 收敛：原各 setter 的 getInstance+setX 样板统一；null = 删除键）。
-  Future<void> _persistPrefs(String key, Object? value) async {
+  static const _kProfileCacheMigrated = 'dsh_mr_profile_cache_migrated_v1';
+  static const _kProfileCacheTarget = 'dsh_mr_profile_cache_migrated_target';
+
+  static const Set<String> _profileScopedKeys = {
+    _kSession,
+    _kWorkspace,
+    _kSessCache,
+  };
+
+  String _scopedKey(String key) =>
+      _profileScope.isNotEmpty && _profileScopedKeys.contains(key)
+      ? '$key.$_profileScope'
+      : key;
+
+  Future<void> _persistPrefs(
+    String key,
+    Object? value, {
+    String? scope,
+    int? epoch,
+  }) async {
+    final capturedScope = scope ?? _profileScope;
+    bool stillCurrent() =>
+        capturedScope == _profileScope &&
+        (epoch == null || epoch == _updateEpoch);
+    key = scope == null
+        ? _scopedKey(key)
+        : (_profileScopedKeys.contains(key)
+              ? '$key.$scope'
+              : key);
     final prefs = await SharedPreferences.getInstance();
+    // getInstance 也是 await：真正写前再核验 epoch+scope（A→B→A 同 scope 不同代）。
+    if (!stillCurrent()) return;
     if (value is String) {
       await prefs.setString(key, value);
     } else if (value is bool) {
@@ -688,10 +769,21 @@ class AppStore extends ChangeNotifier {
   /// 返回 null 表示切换成功；否则返回错误描述（保持原连接不变）。
   Future<String?> switchBase(String base) async {
     if (_normPath(base).isEmpty) return '地址为空';
-    final err = await api.probeBase(base);
-    if (err != null) return '该地址不可达';
-    AppLog.instance.log('手动切换地址 → $base');
-    await api.save(base: base, token: api.token);
+    final manager = connections;
+    if (manager != null) {
+      final current = manager.active;
+      final generation = manager.generation;
+      if (current == null || !await manager.verifyCandidate(base)) return '无法核实目标电脑，请通过我的电脑重新添加';
+      if (!await manager.commitActiveBase(base, expectedProfileId: current.id,
+        expectedHostId: current.hostId, expectedGeneration: generation)) { return '连接已变化，请重试'; }
+      api.applyConnection(base: base, connectionPath: current.path,
+        connectionToken: api.token, profile: current.id, hostIdentity: current.hostId,
+        generation: manager.generation, urls: manager.active!.baseUrls);
+    } else {
+      final err = await api.probeBase(base);
+      if (err != null) return '该地址不可达';
+      await api.save(base: base, token: api.token);
+    }
     disposeBridge();
     connect();
     // 关键：显式通知刷新。若连接状态未变化（如正卡在 connecting），
@@ -997,6 +1089,7 @@ class AppStore extends ChangeNotifier {
   /// 先探测电脑连通性，不通则轮换候选地址再试一次；恢复后重建 SSE 并拉全量数据。
   /// 返回是否与电脑连通（供 UI 做失败提示；日常成功静默）。
   Future<bool> refreshAll() async {
+    final start = _hostReadStamp();
     var ok = false;
     // 快照时序基准：请求发起时记下帧计数，期间若有 agent/status 帧落地则只合并不裁剪
     final epoch = _agentStatusEpoch;
@@ -1011,8 +1104,11 @@ class AppStore extends ChangeNotifier {
       _emitChatEvent(ChatEvent(type: '_capabilities', data: {}));
       _syncAgentStatus(d, snapshotEpoch: epoch);
     } catch (_) {
+      if (!_hostReadStillCurrent(start)) return false;
       // 连接不通：尝试轮换到下一个候选地址（黑洞快速切换）再探测一次
-      if (api.rotateBaseUrl()) {
+      final rotation = await api.rotateBaseUrlVerified();
+          if (rotation.stale) return false;
+          if (rotation.rotated) {
         AppLog.instance.log('刷新探测失败 → 切换地址 ${api.baseUrl}');
         try {
           final d = await api.getJson(
@@ -1133,13 +1229,13 @@ class AppStore extends ChangeNotifier {
       unawaited(refreshNotifs(notify: false));
       unawaited(refreshActions(notify: false));
       try {
-        catalog = await api.catalog();
+        final catalogStamp = _hostReadStamp();
+        final fetchedCatalog = await api.catalog();
+        if (!_hostReadStillCurrent(catalogStamp)) return;
+        catalog = fetchedCatalog;
+        // 复用 guarded 方法：sessionId/连接代在 await 后再次核对。
         if (sessionId != null) {
-          try {
-            sessionConfig = await api.sessionConfig(sessionId!);
-          } catch (_) {
-            /* 冷会话保持旧值 */
-          }
+          await refreshSessionConfig();
         }
         notifyListeners();
       } catch (_) {
@@ -1152,8 +1248,11 @@ class AppStore extends ChangeNotifier {
 
   /// 拉取模型目录（新建会话弹层懒加载用），成功返回目录、失败返回 null。
   Future<Catalog?> refreshCatalog({bool force = false}) async {
+    final stamp = _hostReadStamp();
     try {
-      catalog = await api.catalog(refresh: force);
+      final fetched = await api.catalog(refresh: force);
+      if (!_hostReadStillCurrent(stamp)) return null;
+      catalog = fetched;
       notifyListeners();
       return catalog;
     } catch (_) {
@@ -1162,8 +1261,10 @@ class AppStore extends ChangeNotifier {
   }
 
   Future<void> refreshWorkspaces({bool notify = true}) async {
+    final stamp = _hostReadStamp();
     try {
       final raw = await api.workspaces();
+      if (!_hostReadStillCurrent(stamp)) return;
       // v3.1.1(issue #5)：条目保留服务端原始路径（展示/回传 cwd 都用原始形态）——
       // 规范化只用于匹配比较（_normPath 统一 `/`/`\` 与大小写）；
       // 旧实现把 path 归一成 `\` 形态存入，WSL/Linux 上会被当作 cwd 发回服务端。
@@ -1289,6 +1390,262 @@ class AppStore extends ChangeNotifier {
     sessionAgentStatus.removeWhere((id, _) => isNonRoot(id));
     agentStatusMap.removeWhere((agentId, _) => isNonRoot(normalized(agentId)));
     if (hadState) notifyListeners();
+  }
+
+  /// #152 P1：切宿主清空全部宿主投影；disposeBridge 会刻意保留根 running，不能复用。
+  void _clearHostProjection() {
+    catalog = null;
+    sessionConfig = SessionConfig();
+    actions = [];
+    _updateEpoch++;
+    notifs = [];
+    _firstUnreadSeen = false;
+    _lastUnread = 0;
+    subagentRunningByRoot.clear();
+    api.resetHostProjection();
+    agentStatus = 'idle';
+    agentStatusMap.clear();
+    sessionAgentStatus.clear();
+    jobsBySession.clear();
+    queueBySession.clear();
+    _queueFramed.clear();
+    _pendingQuestionsBySession.clear();
+    _pendingApprovalsBySession.clear();
+    pendingQuestion = null;
+    pendingApproval = null;
+    unread = 0;
+    _sseBusy = false;
+    _retry = 0;
+  }
+
+  /// #152：staged 切换连接档案。失败时旧连接/旧页面状态保持不变。
+  /// 所有激活入口（首次手动/扫码、设置添加/切换）的统一收口。
+  bool _draftScopeMigrated = false;
+
+  Future<void> _finishActivation(
+    ConnectionManager manager, {
+    String? draftMigrationFrom,
+  }) async {
+    // 只有「同一 profile 首次从空 hostId 绑定可信 hostId」才迁移内存草稿；
+    // A↔B 换档绝不迁移/删除 A 的草稿。
+    if (!_draftScopeMigrated &&
+        draftMigrationFrom != null &&
+        draftMigrationFrom.isNotEmpty &&
+        draftMigrationFrom != manager.profileScope) {
+      final moved = <String, String>{};
+      final oldKeys = <String>[];
+      for (final key in _drafts.keys) {
+        if (!key.endsWith('@$draftMigrationFrom')) continue;
+        oldKeys.add(key);
+        moved['${key.substring(0, key.length - draftMigrationFrom.length - 1)}@${manager.profileScope}'] =
+            _drafts[key]!;
+      }
+      if (moved.isNotEmpty) {
+        _drafts.addAll(moved);
+        for (final key in oldKeys) {
+          _drafts.remove(key);
+        }
+      }
+      _draftScopeMigrated = true;
+    }
+    // Api 已经是新宿主；再销毁旧 SSE/重连/刷新代并清宿主态。
+    disposeBridge();
+    sessionId = null;
+    sessions = [];
+    workspaces = [];
+    workspacePath = null;
+    _clearHostProjection();
+    _profileScope = manager.profileScope;
+    ProfileNamespace.setScope(_profileScope);
+    notifyListeners();
+    await onConnectionSwitched?.call();
+    connect();
+    unawaited(refreshAll());
+  }
+
+  /// 提交失败回滚后旧 Api 已被临时替换过：旧 SSE epoch 也失效，必须重建保活。
+  void _restoreCurrentConnectionAfterFailedSwitch(ConnectionManager manager) {
+    if (!manager.configured || manager.active == null) return;
+    disposeBridge();
+    connect();
+    unawaited(refreshAll());
+  }
+
+  /// #152：staged 切换连接档案。失败时旧连接/旧页面状态保持不变。
+  Future<String?> switchProfile(
+    String profileId, {
+    bool allowHostChange = false,
+    bool allowInsecure = false,
+  }) async {
+    final manager = connections;
+    if (manager == null) return '连接档案未初始化';
+    try {
+      final oldProfile = manager.active;
+      final oldScope = manager.profileScope;
+      final stage = await manager.stageSwitch(
+        profileId,
+        allowHostChange: allowHostChange,
+        allowInsecure: allowInsecure,
+      );
+      await manager.commitSwitch(stage);
+      final newProfile = manager.active;
+      final firstBinding = oldProfile != null &&
+          newProfile != null &&
+          oldProfile.id == newProfile.id &&
+          oldProfile.hostId.isEmpty &&
+          newProfile.hostId.isNotEmpty;
+      await _finishActivation(
+        manager,
+        draftMigrationFrom: firstBinding ? oldScope : null,
+      );
+      return null;
+    } on ConnectionSwitchException catch (e) {
+      _restoreCurrentConnectionAfterFailedSwitch(manager);
+      return e.message;
+    } catch (e) {
+      _restoreCurrentConnectionAfterFailedSwitch(manager);
+      return '切换失败：$e';
+    }
+  }
+
+  /// 首次配置/重配置当前连接：manager 负责 staged 事务，store 负责统一清态/重连。
+  Future<String?> connectManualProfile({
+    required String baseUrl,
+    required String token,
+    bool allowInsecure = false,
+  }) async {
+    final manager = connections;
+    if (manager == null) return '连接档案未初始化';
+    try {
+      final oldProfile = manager.active;
+      final oldScope = manager.profileScope;
+      await manager.connectManual(
+        baseUrl: baseUrl,
+        token: token,
+        allowInsecure: allowInsecure,
+      );
+      final newProfile = manager.active;
+      final firstBinding = oldProfile != null &&
+          newProfile != null &&
+          oldProfile.id == newProfile.id &&
+          oldProfile.hostId.isEmpty &&
+          newProfile.hostId.isNotEmpty;
+      await _finishActivation(
+        manager,
+        draftMigrationFrom: firstBinding ? oldScope : null,
+      );
+      return null;
+    } on ConnectionSwitchException catch (e) {
+      _restoreCurrentConnectionAfterFailedSwitch(manager);
+      return e.message;
+    } catch (e) {
+      _restoreCurrentConnectionAfterFailedSwitch(manager);
+      return '连接失败：$e';
+    }
+  }
+
+  /// 迁移/凭据恢复失败后的显式重试；成功后统一清态/重连。
+  Future<String?> retryConnectionLoad() async {
+    final manager = connections;
+    if (manager == null) return '连接档案未初始化';
+    try {
+      await manager.load();
+      if (!manager.configured) {
+        return manager.connectionStateError.isNotEmpty
+            ? manager.connectionStateError
+            : '安全凭据仍不可用，请重新输入口令';
+      }
+      await _finishActivation(manager);
+      return null;
+    } catch (e) {
+      return '恢复失败：$e';
+    }
+  }
+
+  /// 编辑现有档案并激活；失败保留旧档案/旧 token/Api。
+  Future<String?> editAndSwitchProfile(
+    ConnectionProfile profile, {
+    required String baseUrl,
+    String? token,
+    String? displayName,
+    bool allowInsecure = false,
+    String? note,
+  }) async {
+    final manager = connections;
+    if (manager == null) return '连接档案未初始化';
+    try {
+      await manager.editProfile(
+        profile,
+        note: note,
+        baseUrl: baseUrl,
+        token: token,
+        displayName: displayName,
+        allowInsecure: allowInsecure,
+      );
+      await _finishActivation(manager);
+      return null;
+    } on ConnectionSwitchException catch (e) {
+      _restoreCurrentConnectionAfterFailedSwitch(manager);
+      return e.message;
+    } catch (e) {
+      _restoreCurrentConnectionAfterFailedSwitch(manager);
+      return '保存失败：$e';
+    }
+  }
+
+  /// 添加并立即激活：先落档案（非 active），再走统一 staged switch。
+  Future<String?> addAndSwitchProfile({
+    required String displayName,
+    required String baseUrl,
+    required String token,
+    bool allowInsecure = false,
+    String? path,
+    String? note,
+  }) async {
+    final manager = connections;
+    if (manager == null) return '连接档案未初始化';
+    ConnectionProfile? created;
+    try {
+      created = await manager.addProfile(
+        note: note ?? '',
+        displayName: displayName,
+        baseUrl: baseUrl,
+        token: token,
+        path: path ?? Api.forProbe(baseUrl, '').path,
+        tlsPolicy: baseUrl.startsWith('https://')
+            ? ProfileTlsPolicy.https
+            : ProfileTlsPolicy.httpPrivate,
+        insecureConfirmed: allowInsecure,
+        switchNow: false,
+      );
+      final error = await switchProfile(
+        created.id,
+        allowInsecure: allowInsecure,
+      );
+      if (error != null) {
+        await _discardUnactivatedProfile(manager, created);
+      }
+      return error;
+    } on ConnectionSwitchException catch (e) {
+      if (created != null) await _discardUnactivatedProfile(manager, created);
+      return e.message;
+    } catch (e) {
+      if (created != null) await _discardUnactivatedProfile(manager, created);
+      return '添加失败：$e';
+    }
+  }
+
+  /// 首次添加失败时不要留下半成品档案/口令：只有已激活的档案才保留。
+  Future<void> _discardUnactivatedProfile(
+    ConnectionManager manager,
+    ConnectionProfile profile,
+  ) async {
+    if (manager.activeProfileId == profile.id) return;
+    try {
+      await manager.deleteProfile(profile.id);
+    } catch (_) {
+      // 清理失败不覆盖原始连接错误；下次仍可在档案页手动删除。
+    }
   }
 
   /// 连接身份变化 → 旧代的刷新归属全部失效（幂等：身份没变就什么都不做）。
@@ -1436,9 +1793,26 @@ class AppStore extends ChangeNotifier {
   int unreadOf(String sessionId) =>
       notifs.where((n) => n.unread && n.sessionId == sessionId).length;
 
+  ({int epoch, String identity, String profile, String host}) _hostReadStamp() => (
+    epoch: api.connectionEpoch,
+    identity: api.connectionIdentity,
+    profile: api.profileId,
+    host: api.hostIdentity,
+  );
+
+  bool _hostReadStillCurrent(
+    ({int epoch, String identity, String profile, String host}) stamp,
+  ) =>
+      stamp.epoch == api.connectionEpoch &&
+      stamp.identity == api.connectionIdentity &&
+      stamp.profile == api.profileId &&
+      stamp.host == api.hostIdentity;
+
   Future<void> refreshNotifs({bool notify = true}) async {
+    final stamp = _hostReadStamp();
     try {
       final items = await api.notifications();
+      if (!_hostReadStillCurrent(stamp)) return;
       notifs = items;
       final u = items.where((n) => n.unread).length;
       // 未读增量对比：重连/离线期间新增的通知也能触发提示（不只靠实时事件）
@@ -1460,19 +1834,25 @@ class AppStore extends ChangeNotifier {
   }
 
   Future<void> refreshActions({bool notify = true}) async {
+    final stamp = _hostReadStamp();
     try {
-      actions = await api.actions();
+      final fetched = await api.actions();
+      if (!_hostReadStillCurrent(stamp)) return;
+      actions = fetched;
       if (notify) notifyListeners();
     } catch (_) {
-      actions = [];
+      if (_hostReadStillCurrent(stamp)) actions = [];
     }
   }
 
   Future<void> refreshSessionConfig() async {
     final id = sessionId;
     if (id == null) return;
+    final stamp = _hostReadStamp();
     try {
-      sessionConfig = await api.sessionConfig(id);
+      final config = await api.sessionConfig(id);
+      if (!_hostReadStillCurrent(stamp) || sessionId != id) return;
+      sessionConfig = config;
       notifyListeners();
     } catch (_) {}
   }
@@ -1535,25 +1915,46 @@ class AppStore extends ChangeNotifier {
     AppLog.instance.log('SSE: connect → ${api.baseUrl}');
     api.onSseKeepalive = _touchLiveness;
     _startWatchdog();
+    final epoch = api.connectionEpoch;
     _sub = api.eventsRaw().listen(
-      _onFrame,
+      (frame) { if (epoch == api.connectionEpoch) _onFrame(frame); },
       onError: (e) {
+        if (epoch != api.connectionEpoch) return;
         AppLog.instance.log('SSE: error $e');
         if ('$e'.contains('SSE HTTP 503')) _sseBusy = true;
         // 超时 = 黑洞地址（路由不可达，如手机关了组网 VPN）→ 立即轮换候选地址，
         // 不再白等 3×15 秒的重试循环（连接被拒/中断等瞬时错误仍走正常退避）
-        if (e is TimeoutException && api.rotateBaseUrl()) {
-          AppLog.instance.log('SSE: 超时视为黑洞 → 立即切换 ${api.baseUrl}');
-          _retry = 0;
+        if (e is TimeoutException) {
+          unawaited(_rotateVerifiedThenSchedule());
+        } else {
+          _scheduleReconnect();
         }
-        _scheduleReconnect();
       },
       onDone: () {
+        if (epoch != api.connectionEpoch) return;
         AppLog.instance.log('SSE: done（连接关闭）');
         _scheduleReconnect();
       },
       cancelOnError: true,
     );
+  }
+
+  Future<void> _rotateVerifiedThenSchedule() async {
+    final rotation = await api.rotateBaseUrlVerified();
+    if (rotation.stale ||
+        rotation.epoch != api.connectionEpoch ||
+        rotation.identity != api.connectionIdentity) {
+      return; // stale：不得取消/重连当前 B。
+    }
+    if (rotation.rotated) {
+      // 轮换提交会改变 base/epoch；旧 SSE 必须取消并复位守卫，否则 connect 永远被挡。
+      _sub?.cancel();
+      _sub = null;
+      _connecting = false;
+      AppLog.instance.log('SSE: 超时视为黑洞 → 立即切换 ${api.baseUrl}');
+      _retry = 0;
+    }
+    _scheduleReconnect();
   }
 
   /// App 回到前台时调用：探测电脑端在线状态，SSE 断开则立即重连，并刷新数据。
@@ -1611,6 +2012,10 @@ class AppStore extends ChangeNotifier {
     _retry = 0;
     final type = frame['type'];
     if (type == 'hello') {
+      final identity = frame['hostId'];
+      if (identity is String && identity.isNotEmpty && api.profileId.isEmpty) {
+        api.hostIdentity = identity;
+      }
       final capabilities = frame['capabilities'];
       api.timelineCapabilities =
           capabilities is Map && capabilities['eventTimeline'] is Map
@@ -1805,6 +2210,9 @@ class AppStore extends ChangeNotifier {
           AttentionEvent(
             kind: AttentionKind.question,
             source: api.notificationScope,
+            profileId: api.profileId,
+            hostId: api.hostIdentity,
+            epoch: api.connectionEpoch,
             sessionId: request.sessionId,
             identity: request.rpcId,
             at: DateTime.now(),
@@ -1865,6 +2273,9 @@ class AppStore extends ChangeNotifier {
           AttentionEvent(
             kind: AttentionKind.approval,
             source: api.notificationScope,
+            profileId: api.profileId,
+            hostId: api.hostIdentity,
+            epoch: api.connectionEpoch,
             sessionId: request.sessionId,
             identity: request.approvalId.isEmpty
                 ? request.rpcId
@@ -2106,7 +2517,9 @@ class AppStore extends ChangeNotifier {
           connect();
         } catch (_) {
           // 当前地址连续失败：轮换到下一个候选地址（外出自动切 Tailscale）
-          if (api.rotateBaseUrl()) {
+          final rotation = await api.rotateBaseUrlVerified();
+          if (rotation.stale) return;
+          if (rotation.rotated) {
             AppLog.instance.log('连接切换地址 → ${api.baseUrl}');
             _retry = 0; // 新地址重新开始退避
           } else {
@@ -2142,6 +2555,7 @@ class AppStore extends ChangeNotifier {
   }
 
   void disposeBridge() {
+    api.invalidateConnection();
     _sub?.cancel();
     _retryTimer?.cancel();
     _sessTimer?.cancel();

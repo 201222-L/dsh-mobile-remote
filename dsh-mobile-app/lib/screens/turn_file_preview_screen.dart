@@ -19,6 +19,7 @@ import '../download.dart';
 import '../file_info.dart';
 import '../file_preview.dart';
 import '../l10n.dart';
+import '../media_preview.dart';
 import '../session_files_logic.dart';
 import '../theme.dart';
 import '../turn_file_actions.dart';
@@ -73,6 +74,7 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
   bool _loading = true;
   String? _error;
   Uint8List? _imageBytes;
+  Uint8List? _pdfBytes;
   PreviewVerdict? _preview;
   bool _imageTooLarge = false;
 
@@ -108,7 +110,27 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
       _info = null;
     });
     try {
-      if (_isImage) {
+      if (isPdf(widget.name)) {
+        final prefix = await _prefix(previewMediaLimit + 1);
+        final over =
+            prefix.truncated || prefix.bytes.length > previewMediaLimit;
+        _pdfBytes = over ? null : prefix.bytes;
+        _preview = const PreviewUnavailable('PDF');
+        _info = FileInfoData.fromPrefix(
+          name: widget.name,
+          displayPath: widget.display,
+          prefix: prefix,
+          notice: over
+              ? L10n.t(
+                  'PDF 超过 8 MiB，下载后查看',
+                  'PDF over 8 MiB. Download to view.',
+                )
+              : L10n.t(
+                  '无法预览此 PDF，可下载后查看',
+                  'PDF preview unavailable. Download to view.',
+                ),
+        );
+      } else if (_isImage) {
         final prefix = await _prefix(kTurnTailImagePreviewLimit);
         final total = prefix.total;
         if (total != null && total > prefix.bytes.length) {
@@ -206,6 +228,10 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
       if (_imageDecodeFailed) return _infoBody();
       return _imageBody();
     }
+    final pdf = _pdfBytes;
+    if (pdf != null && !_loading && _error == null) {
+      return PdfPreview(key: ObjectKey(pdf), bytes: pdf, fallback: _infoBody());
+    }
     final verdict = _preview;
     if (_loading || verdict == null) {
       return GitFileViewer(
@@ -227,6 +253,13 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
       mode: GitFileViewerMode.content,
       path: widget.display,
       content: text.text,
+      imageLoader: widget.coordinate == null
+          ? null
+          : documentImages(
+              widget.api,
+              widget.coordinate!.sessionId,
+              widget.display,
+            ),
       encodingLabel: text.encodingLabel,
       truncated: text.truncated,
       truncatedMessage: L10n.t(

@@ -54,3 +54,13 @@ jobs:
         with:
           name: android-test-results
           path: dsh-mobile-app/build/app/reports
+  macos-images:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+      - run: node --test test/workspace-image.test.mjs

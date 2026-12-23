@@ -748,7 +748,7 @@
 - OpenCode Go 多账号对齐 dsh-opencode-go **0.7.3** 的 `accountsOf` / `previewRefOf` 契约（0.7.3 起不再合成 legacy 活跃账号、保留设置顺序、不移动）：读取设置行 `opencode-go`（profile 插件条目 id / `dsh-opencode-go` 插件设置命名空间，宿主 `settings.describe()` 以其为 `ns`；该行不存在时兼容回退旧迁移 id `llm-opencode-go`，两行并存时以 `opencode-go` 为准且不合并；设置读取本身失败仍按来源级失败）的 `accounts: [{id,name,apiKeyEnv,plan...}]`：`accountsOf = accounts ?? []`，`accounts` 非空时保留设置顺序、不移动、不合成（恰好 20 项且顶层 ref 未命中仍合法）；宽容旧 `plan`/`participateInSubagentPool` 及其它无关旧字段（忽略不透传）；接受合法历史 `legacy:<自身ref>` 条目（仅该条目容许空 `name`，响应 `id` 沿用稳定哈希 `legacy-<32hex>`），普通/新账号不要求 legacy 前缀且非空 `name` 必填。严格拒绝仍保留并来源级失败（`provider-unavailable` 稳定文案，不查凭据/不 fetch、不泄露原文）：设置/元素非对象、`accounts` 非数组、>20、重复 id/ref、非法 `apiKeyEnv`/ref（沿用现有正则与保留名限制）、非法 id（空/空白/控制字符/>128）、`name` 非字符串/>80/空白（合法历史 legacy 除外）、`enabled` 存在但非 boolean、顶层 ref 非空非法。活动账号按 `previewRefOf`（见 `active` 字段）：命中非首项保持原顺序；`apiKeyEnv` 未命中回退 `accounts[0]`；命中的是停用账号时回退首个启用账号；`E` 为空无 active。每个启用账号按自身 `apiKeyEnv` 独立解析宿主机凭据（credentials service，环境变量兜底；未上手机），并发 ≤4 请求固定官方 `GET https://opencode.ai/zen/go/v1/usage`，单账号超时 15 秒、整体预算 60 秒（到预算未完成账号按账号级 `timeout` 收口）；缺凭据 → `missing-credential`、超时/预算到期 → `timeout`、其它失败 → `provider-unavailable`；`percent` 转为 `remainingPercent = 100 - percent`，`rate-limited` 保留并标 `limited: true`；绝不接受可配置 baseURL。顶层配额仅复制 active 账号成功结果的 `windows`（不合计）；active 失败/不存在/停用时省略。`accounts` 缺失/null/空数组或旧宿主才退化原单凭据路径：先尊重设置行 `apiKeyEnv`（省略默认 `OPENCODE_API_KEY`），再回退旧 `llm-pi-ai` `opencode-go.apiKeyEnv` / `llm-pi-ai/opencode-go` API-key record / `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` 链，保持原有来源级失败语义。安全：普通 id/label 也不回显 ref、完整邮箱、token 或路径；危险 id 稳定不透明化为 `account-<32hex>`，危险 label 用 `Account N`；所有 ref（含未命中顶层）不外泄；保留邮箱脱敏（`ah••@qq.com`）。
 - **超时预算与旧客户端兼容**：OpenCode Go 多账号查询单账号超时 15 秒、并发 ≤4、整体预算 60 秒（`OPENCODE_MULTI_ACCOUNT_BUDGET_MS`）；App `accountUsage` 默认客户端超时 90 秒（`Api.accountUsage`），大于服务端预算以避免客户端先超时。已知旧 App 降级形态：新后端在活动账号失败时仍保留 source 且 `failedCount=0`，但省略顶层配额字段；旧 App 忽略 `accounts[]` 会显示空配额卡片（无失败提示、不崩溃），账号级失败提示仅新 App 展示（不要求改旧 App）。`disabled`/`available:false` 对不认识该字段的旧版 App 可能显示为普通不可用账号；全停用时旧客户端同样显示空配额卡（不伪造 `failure`、不要求改旧 App）。实现对齐 `dsh-opencode-go` 0.7.3（多账号契约）与 `dsh-codex-connect` 0.2.0-alpha.21 的公开 API；能力按公开 API 是否存在探测，不依赖版本号硬编码。
 - `failedCount` 只统计“已配置但本次查询失败”的**来源级**失败；未配置来源、账号级失败与停用账号不算失败。`failedCount > 0` 时 App 显示汇总提示，不显示失败来源细节。
-- 查询快照在电脑进程内缓存 60 秒并共享并发请求；手动 `refresh=1` 的连点在 2 秒内复用快照、超过 2 秒重新读取设置并**仅查询启用账号**（停用账号永不查询、不占凭据/预算）；旧缓存到期前可能展示上次结果，`refresh=1` 才重读设置；**账号级失败/停用快照（`failedCount === 0`）仍缓存 60 秒**，来源级失败（`failedCount > 0`）不缓存并清掉旧快照；整份快照查询完成后原子替换。不写手机或电脑持久化文件。配额窗口不相加，有限 Credits 和个人消费上限分别展示。
+- 查询快照在电脑进程内缓存 60 秒并共享并发请求；手动 `refresh=1` 的连点在 2 秒内复用快照、超过 2 秒重新读取设置并**仅查询启用账号**（停用账号永不查询、不占凭据/预算）；每次请求先检查 Codex 的公开账号摘要和 OpenCode Go 的本地账号设置。切换账号、登出、增删或停用账号会立即使旧快照和在途请求失效。旧版 Codex 连接器未提供 `accounts()` 时仍按原有 TTL 刷新；**账号级失败/停用快照（`failedCount === 0`）仍缓存 60 秒**，来源级失败（`failedCount > 0`）不缓存并清掉旧快照；整份快照查询完成后原子替换。不写手机或电脑持久化文件。配额窗口不相加，有限 Credits 和个人消费上限分别展示。
 - 安全：响应与日志不包含 token、密钥、凭据 ref、`apiKeyEnv` 原文、完整邮箱、原始异常/HTTP 原文或本机路径；普通 id/label 也不得回显 ref、完整邮箱、token 或路径（危险 id 稳定不透明化、危险 label 用 `Account N` 序号兜底）；账号标签使用插件/设置提供的安全投影。
 - HTTP 错误只返回通用 `502 account-usage-failed`（单来源失败不会使整体请求失败）。
 
@@ -1794,7 +1794,7 @@ Range / 条件请求语义：
 2. **cwd 内无需授权**：目标路径（词法归一后）在会话 cwd 内时直接走 fd 校验，旧 App 行为不变。
 3. **cwd 外必须授权**：`..` 逃逸、其它工作区、绝对路径越界一律视为 cwd 外，未带 `consentId` → `403 consent-required`。授权只解除「cwd 外」这一道限制，不绕过类型/大小/像素/fd 校验。
 4. **真实 fd 校验（fail-closed）**：Linux 上以 `O_NOFOLLOW` 打开文件，再用 `/proc/self/fd/<fd>` 读出实际路径复检：无 consent 时实际路径必须仍落在 cwd real 与某个登记工作区根内；实际文件名扩展名必须仍是期望图片类型。open 报 `ELOOP` / `EACCES` / `EPERM` 或实际路径逃逸 → `403 path-outside-workspace`。
-5. **平台门禁**：非 Linux、无 `O_NOFOLLOW`、无 procfs（Windows / macOS）→ `501 image-verification-unavailable`，**不退化为 realpath→stat→read**（那会重新引入 TOCTOU）。测试对 Windows/macOS 有 501 平台门禁用例，不伪造 200。
+5. Windows 本地盘通过 `CreateFileW` 拒绝末级重解析点，按 `GetFinalPathNameByHandleW` 校验后用同一句柄读取。macOS 使用 `O_NOFOLLOW` 和 `F_GETPATH`。两者按需加载可选依赖 `koffi`。缺少绑定或无法验证路径时返回 `501 image-verification-unavailable`。申请授权也使用相同校验。
 6. **只接受普通文件**：目录 / FIFO / socket / 设备 / 空文件 / 读空 → `404 image-not-found`。
 
 **响应 200 / 304**
@@ -1867,11 +1867,11 @@ connection: close
 | 413 | `image-too-large` | 字节 > 8 MiB，或宽/高 > 8192，或像素总数 > 40,000,000 |
 | 415 | `unsupported-image-type` | 扩展名不在白名单、magic 与扩展名不符、图片头解析失败 |
 | 415 | `unsupported-image-symlink` | consent 阶段目标末级是符号链接 |
-| 501 | `image-verification-unavailable` | 平台无法做 fd 校验（非 Linux / 无 `O_NOFOLLOW` / 无 procfs），fail-closed |
+| 501 | `image-verification-unavailable` | 平台无法做 fd 校验（缺少平台支持或原生绑定），fail-closed |
 
 > 错误体统一 `{ "error": string, "detail"?: string }`，**不泄露**主机绝对路径（含进程 cwd）。
 
-> 验证：`test/workspace-image.test.mjs`（合法 PNG/JPEG、相对/绝对路径、HEAD/304、目录逃逸与 symlink → 403、类型/大小/像素限制、consent 的 once / session-directory / 过期 / 跨会话 / 伪造、consent 不绕过限制、非 Linux 501 平台门禁）。
+> 验证：`test/workspace-image.test.mjs`（合法 PNG/JPEG、相对/绝对路径、HEAD/304、目录逃逸与 symlink → 403、类型/大小/像素限制、consent 的 once / session-directory / 过期 / 跨会话 / 伪造、consent 不绕过限制、跨平台句柄校验及 501 降级）。
 
 ### 6.26 GET|POST /m/api/git/graph（双传输 + 全部分支模式）
 
@@ -2505,3 +2505,7 @@ retry-after: 5
 **旧宿主**：端点不存在时返回 `404 not-found`（旧插件不注册该路径；非 GET/HEAD 才是 `405`）。App 把 `404`/`405` 都映射为 `endpoint-missing`（「当前电脑端不支持只读设置查看」）并整页降级；端点存在但能力缺失时走上表的 `supported:false` + `reason`（同样整页降级，不伪造设置项、不补默认值）。
 
 > 验证：`test/host-settings.test.mjs`（白名单投影、三层脱敏、嵌套 secret、默认值旁路、凭据/路径/URL 负例、重复 ns 与重复 secret 冲突、异常 Proxy/accessor、稳定原因码、`writable:false`）、`dsh-mobile-app/test/issue106_host_settings_model_test.dart` 与 `issue106_host_settings_view_test.dart`（App 侧解析、降级文案与只读渲染）。
+
+### 连接档案与宿主标识（#99）
+
+`GET /m/api/bootstrap` 的 `plugin.hostId` 与 SSE `hello.hostId` 为同一 DSH 主目录的随机安装标识。只用于区分电脑和检测地址变化，不能替代口令或 TLS。主目录只读且没有可用标识时返回空串，兼容旧插件。手机以本地档案和宿主标识隔离状态，每次只激活一个连接。口令由 Android Keystore 保护，档案中只存连接地址、挂载路径、显示名称、备注和状态等非凭据信息。

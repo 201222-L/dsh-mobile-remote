@@ -26,6 +26,7 @@ import {
 	OPENCODE_ACCOUNT_TIMEOUT_MS,
 	OPENCODE_MULTI_ACCOUNT_BUDGET_MS,
 	queryAccountUsage,
+	accountUsageScope,
 	queryCodexUsage,
 	queryDeepSeekUsage,
 	queryOpenCodeUsage,
@@ -1861,4 +1862,68 @@ test("#113 缓存：并发请求共享 in-flight；异常不缓存；强刷期�
 	assert.equal(calls, 2);
 	await assert.rejects(() => cache.get(true), /boom/);
 	assert.equal(calls, 3, "异常不缓存，下次重试");
+});
+
+test("#113 Codex 切换、登出和 OpenCode 停用立即失效，缓存不保留凭据或账号原文", async () => {
+	let selected = "A";
+	let enabled = true;
+	let calls = 0;
+	const deps = {
+		loadCodexConnect: async () => ({
+			OpenAICodexCredentialStore: class {
+				async accounts() {
+					if (selected === "offline") throw new Error("unreadable");
+					return selected ? ["A", "B"].map(accountKey => ({
+						accountKey, active: accountKey === selected, displayName: SECRET_A,
+					})) : [];
+				}
+			},
+		}),
+	};
+	const scope = () => accountUsageScope(makeCtx({ settings: settingsWithRows([
+		["opencode-go", { accounts: [{ id: "a", name: "a", apiKeyEnv: "OPENCODE_A", enabled }] }],
+	]) }), deps);
+	const cache = createAccountUsageCache({
+		accountScope: scope,
+		query: async () => ({ failedCount: 0, selected, calls: ++calls }),
+	});
+	assert.match(await scope(), /^[0-9a-f]{64}$/);
+	assert.equal((await cache.get(true)).calls, 1);
+	assert.equal((await cache.get()).calls, 1);
+	selected = "B";
+	assert.equal((await cache.get(true)).selected, "B");
+	selected = "";
+	assert.equal((await cache.get()).selected, "");
+	enabled = false;
+	assert.equal((await cache.get()).calls, 4);
+	selected = "offline";
+	assert.equal((await cache.get()).calls, 5);
+	assert.equal((await cache.get()).calls, 6);
+});
+
+test("#113 旧账号的慢响应不能改写新账号快照或清空新请求", async () => {
+	let active = "A";
+	const entered = Promise.withResolvers();
+	const slow = Promise.withResolvers();
+	let calls = 0;
+	const cache = createAccountUsageCache({
+		accountScope: async () => active,
+		query: async () => {
+			calls++;
+			if (active === "A") {
+				entered.resolve();
+				await slow.promise;
+				return { failedCount: 0, id: "A" };
+			}
+			return { failedCount: 0, id: "B" };
+		},
+	});
+	const first = cache.get();
+	await entered.promise;
+	active = "B";
+	assert.equal((await cache.get()).id, "B");
+	slow.resolve();
+	assert.equal((await first).id, "A");
+	assert.equal((await cache.get()).id, "B");
+	assert.equal(calls, 2);
 });

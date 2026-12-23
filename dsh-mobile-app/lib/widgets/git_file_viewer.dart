@@ -108,6 +108,7 @@ class GitFileViewer extends StatefulWidget {
     this.path,
     this.oldPath,
     this.content = '',
+    this.imageLoader,
     this.diff = '',
     this.encodingLabel,
     this.truncated = false,
@@ -137,6 +138,7 @@ class GitFileViewer extends StatefulWidget {
 
   /// [GitFileViewerMode.content] 的已加载文本。
   final String content;
+  final MarkdownImageLoader? imageLoader;
 
   /// [GitFileViewerMode.diff] 的已加载 unified diff 文本。
   final String diff;
@@ -511,7 +513,7 @@ class _GitFileViewerState extends State<GitFileViewer>
           padding: const EdgeInsets.only(bottom: 4),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: renderMarkdownBlocks(_markdownChunks[i], ctx),
+            children: renderMarkdownBlocks(_markdownChunks[i], ctx, imageLoader: widget.imageLoader),
           ),
         ),
       );

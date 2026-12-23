@@ -11,6 +11,7 @@
 // v3.3.1（可观测性）：真机反馈「审批通知有时不弹，挂到超时也不弹」。此前每个提前返回的分支都是
 // 静默的（未就绪 / 前台 / 去重 / 系统拒绝），现场没有任何线索。现在**每个分支都写一行日志**，
 // 并把权限查询（areNotificationsEnabled）拆出来，用户手动开启后不必重启 App。
+import 'profile_namespace.dart';
 import 'dart:io';
 
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
@@ -174,6 +175,7 @@ class LocalNotifier {
       try {
         final m = jsonDecode(payload);
         if (m is Map) {
+          if (m['scope'] != null && m['scope'] != ProfileNamespace.scope) return null;
           final s = m['s'];
           if (s is String && s.trim().isNotEmpty) return s.trim();
           // 合法 JSON 但没有会话：明确返回 null，别把整段 JSON 当 id 传下去。
@@ -287,6 +289,7 @@ class LocalNotifier {
           if (row is! Map || row['key'] is! String || row['s'] is! String) {
             continue;
           }
+          if (row['scope'] != null && row['scope'] != ProfileNamespace.scope) continue;
           rows.add({
             'key': row['key'],
             'id': n.id,
@@ -374,6 +377,7 @@ class LocalNotifier {
           's': sessionId,
           'k': kind,
           'key': key,
+          'scope': ProfileNamespace.scope,
           'id': id,
           'source': source,
           'at': at?.millisecondsSinceEpoch,

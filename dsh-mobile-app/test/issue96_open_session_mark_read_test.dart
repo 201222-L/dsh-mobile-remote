@@ -97,14 +97,24 @@ void main() {
     );
   });
 
-  test('缓存已命中 → 不做多余拉取，直接标已读', () async {
+  // issue #205（P2）：缓存命中不再是跳过依据——缓存里留着旧未读会掩盖后台新到的未读。
+  // 现在即使缓存里已有该会话未读，也先取一次权威列表再标。
+  test('缓存已命中 → 仍先取权威列表，再标权威列表里的全部未读', () async {
     final store = AppStore();
     store.notifs = [AppNotification.fromJson(_notifJson('n-1', 'session-1'))];
-    served = [_notifJson('n-1', 'session-1', unread: false)];
+    served = [
+      _notifJson('n-1', 'session-1'),
+      _notifJson('n-2', 'session-1'),
+    ];
 
     await store.markSessionNotifsRead('session-1');
 
-    expect(events.first, 'POST:n-1', reason: '缓存命中时第一个请求就应该是标已读');
+    expect(events.first, 'GET', reason: '缓存不是真源，必须先取权威列表');
+    expect(
+      events.where((e) => e.startsWith('POST:')).toList(),
+      ['POST:n-1,n-2'],
+      reason: '权威列表里的两条未读都要标',
+    );
   });
 
   test('确实没有未读 → 不发 mark 请求', () async {

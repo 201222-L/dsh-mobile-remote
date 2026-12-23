@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { apply } from "../lib/index.js";
 
+const WRAPPED_SEEDED_ERROR = Object.assign(new Error("stored session is corrupt", {
+	cause: new Error("seeded session constructor seed must equal its inherited prefix or mark its inherited cut"),
+}), { code: "SESSION_QUERY_CORRUPT_SESSION" });
 const SEEDED_ERROR = new Error("seeded session constructor seed must equal its inherited prefix");
 
 const CONFIG = {
@@ -167,10 +170,11 @@ test("/history：普通读取错误 → 500 session-read-failed（不再伪装 4
 	}
 });
 
-test("/history：已知 seeded 核心缺陷 + readSurface → 200 degraded/current-surface", async () => {
+for (const error of [SEEDED_ERROR, WRAPPED_SEEDED_ERROR]) {
+test("/history：已知 seeded 核心缺陷 + readSurface → 200 degraded/current-surface" + (error === WRAPPED_SEEDED_ERROR ? " (wrapped)" : ""), async () => {
 	const calls = [];
 	const harness = createHarness({ query: {
-		readSession: async (id) => { calls.push(["readSession", id]); throw SEEDED_ERROR; },
+		readSession: async (id) => { calls.push(["readSession", id]); throw error; },
 		readSurface: async (id) => { calls.push(["readSurface", id]); return { events: [surfaceEvent] }; },
 	} });
 	try {
@@ -185,6 +189,7 @@ test("/history：已知 seeded 核心缺陷 + readSurface → 200 degraded/curre
 		harness.clean();
 	}
 });
+}
 
 test("/history：seeded 缺陷但 readSurface 也失败 → 500 session-read-failed", async () => {
 	const harness = createHarness({ query: {
@@ -347,10 +352,11 @@ function dormantAgents(sessionId, resumeCalls) {
 	};
 }
 
-test("/send：seeded 缺陷时用 listEvents/readEvent 恢复历史配置（model/agent preset 保持）", async () => {
+for (const error of [SEEDED_ERROR, WRAPPED_SEEDED_ERROR]) {
+test("/send：seeded 缺陷时用 listEvents/readEvent 恢复历史配置（model/agent preset 保持）" + (error === WRAPPED_SEEDED_ERROR ? " (wrapped)" : ""), async () => {
 	const resumeCalls = [];
 	const query = {
-		readSession: async () => { throw SEEDED_ERROR; },
+		readSession: async () => { throw error; },
 		listEvents: async () => ([
 			{ type: "model/selection", seq: 5 },
 			{ type: "agent-preset/selected", seq: 6 },
@@ -377,6 +383,7 @@ test("/send：seeded 缺陷时用 listEvents/readEvent 恢复历史配置（mode
 		harness.clean();
 	}
 });
+}
 
 test("/send：seeded 缺陷且宿主无 listEvents/readEvent → 默认配置 + configDegraded 标记", async () => {
 	const resumeCalls = [];

@@ -66,6 +66,8 @@ GitHub 只有在默认分支存在该工作流后才提供手动运行入口，�
 - Variables：`OFFICIAL_NPM_SCOPE`（插件包的 registry maintainer 已核对为 `polaris-l`；载体尚未建立 Trusted Publisher，因此目前留空）、`RELEASE_KEY_ID`（默认 `dsh-release-2026`，已有配置无需重配）。
 - npm：由维护者建立两个官方包，并分别配置指向本仓库 `release.yml` 的 Trusted Publisher；为恢复部分发布失败允许 publish 和 dist-tag 操作。用 npm OIDC，不提交长期发布 token。
 
+构建 npm 插件时会保留平台图片读取所需的可选依赖 `koffi`，并把配套 App 包锁定在签名清单指定的同一版本。未设置 `OFFICIAL_NPM_SCOPE` 时只发布 GitHub 附件。
+
 未发布验证：`node --test test/npm-update.test.mjs` 使用本地临时 registry 与测试凭据，实际执行 npm view / pack 和离线安装，覆盖 scope registry 优先级、认证、清单验签、载体配对、profile 依赖名保持及凭据不进入更新状态。这是隔离协议验证，不是公开 npm OIDC 发行成功。
 
 签名清单复用存档更新器中的既有公开密钥；对应私钥由维护者配置。若要换钥，先完成受信公钥的兼容迁移，不能通过关掉验签解决。正式发布未提供 Android 签名时构建失败；日常 debug 构建照常。
