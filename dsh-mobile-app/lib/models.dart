@@ -909,6 +909,58 @@ class ToolCardsCapabilities {
   }
 }
 
+/// 宿主待办（提问/审批）等待上限能力位
+/// （`/bootstrap` 与 SSE `hello` 的 `capabilities.hold`，宿主自本版本起下发）。
+///
+/// 语义（`docs/03-api.md` §3.1）：
+/// - [onlineMs]：手机在线时的 fail-close 上限（毫秒，跟随宿主 `pendingTimeoutMs`）；
+/// - [offlineMs]：离线等待上限；**`0` = 无时间上限**，不是「立即取消」；
+/// - [offlineNoTimeout]：宿主显式声明离线不按时间取消；为 `true` 时 App **不得**
+///   展示「离线 N 分钟后取消」类倒计时/提示；
+/// - [offlineTakeover]：离线时手机侧是否仍创建待办条目（`false` = 离线交桌面 GUI）。
+///
+/// 容错（要求）：整项缺失/不是对象 → [tryParse] 返回 null，行为等价
+/// 旧宿主；单项缺失或类型错 → 该字段为 null（三态：`null` = 宿主没声明，
+/// `false` = 宿主明确声明否），且不影响其它能力位解析。绝不可把 `offlineMs: 0`
+/// 解释成立即取消。
+class HoldCapabilities {
+  final int? version;
+  final int? onlineMs;
+  final int? offlineMs;
+  final bool? offlineNoTimeout;
+  final bool? offlineTakeover;
+
+  const HoldCapabilities({
+    this.version,
+    this.onlineMs,
+    this.offlineMs,
+    this.offlineNoTimeout,
+    this.offlineTakeover,
+  });
+
+  /// 宿主确实下发了可解析的 `hold`（版本 ≥1）；旧宿主 / 空对象为 false。
+  bool get available => version != null && version! >= 1;
+
+  /// 非负有限毫秒数；其它类型/负数/NaN/Infinity → null（不猜测单位或默认值）。
+  static int? _msOf(Object? v) =>
+      v is num && v.isFinite && v >= 0 ? v.toInt() : null;
+
+  /// 解析 `capabilities.hold`；整项缺失/类型错 → null（旧宿主等价行为）。
+  static HoldCapabilities? tryParse(Object? raw) {
+    if (raw is! Map) return null;
+    final version = raw['version'];
+    final noTimeout = raw['offlineNoTimeout'];
+    final takeover = raw['offlineTakeover'];
+    return HoldCapabilities(
+      version: version is num && version.isFinite ? version.toInt() : null,
+      onlineMs: _msOf(raw['onlineMs']),
+      offlineMs: _msOf(raw['offlineMs']),
+      offlineNoTimeout: noTimeout is bool ? noTimeout : null,
+      offlineTakeover: takeover is bool ? takeover : null,
+    );
+  }
+}
+
 // ── 内核问询/审批弹窗（question/requested · approval/requested，与 PC 端同一通道） ──
 
 class AskOption {
