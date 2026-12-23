@@ -26,8 +26,11 @@
 - 💬 **会话管理**：查看/切换/续接全部会话，标题与 PC 端实时同步，按工作区分组（子目录自动归属最近工作区），归档与 PC 端同源
 - ➕ **新建会话**：选 Agent 模式（标准/PTC/极简/创造）+ 选工作目录（跨盘浏览、可新建文件夹）
 - ⚙️ **配置对齐 PC 端**：模型、推理强度、权限预设（危险权限需风险确认）、**默认 Agent 预设 / 默认权限预设可直接修改**（作用于之后新建的会话）
-- 🧑‍🤝‍🧑 **智能体团队（Team）**：与 PC 端「模型与推理」菜单同款开关——根会话一键开/关共享任务板，子代理共同认领任务（宿主需装 `agent-team` 插件；选择写在内核 `team/mode`，重启/重连保留，v3.4）`n- 🏢 **模型提供商互通**：PC 端「设置 → 模型」与手机同一配置通道——37 个内置提供商（anthropic / openai / google / groq 等）手机可见可配（baseURL + API Key 即激活），模型选择器按提供商分组，设置页「模型提供商」可搜索/编辑/探测模型
+- 🧑‍🤝‍🧑 **智能体团队（Team）**：与 PC 端「模型与推理」菜单同款开关——根会话一键开/关共享任务板，子代理共同认领任务（宿主需装 `agent-team` 插件；选择写在内核 `team/mode`，重启/重连保留，v3.4）
+- 🏢 **模型提供商互通**：PC 端「设置 → 模型」与手机同一配置通道——37 个内置提供商（anthropic / openai / google / groq 等）手机可见可配（baseURL + API Key 即激活），模型选择器按提供商分组，设置页「模型提供商」可搜索/编辑/探测模型
 - 👀 **过程可见性**：活动条（思考中 / 正在调用工具实时状态行）+ 可折叠思考面板（默认只显示状态）
+- **会话与电脑信息**（v3.6.0）可从手机调用技能、查看 Git 标签和会话上下文统计，也可以只读查看已脱敏的电脑端设置。
+- **用量与额度**（v3.6.0）OpenCode Go 按启用的账号分别查询。Codex 仅显示当前活动账号的真实额度。
 - 🛠️ **会话工具**：运行中的后台任务实时卡片（可取消）+ 三页签弹层——任务 / 子代理（查看+中断）/ 目标（查看、创建、暂停、继续、标记完成，与 PC 端 goal 服务同源）
 - 🐋 **桌面宠物（大肥鱼）**：MIT 鲸尾女仆常驻桌面——任务/通知/余额驱动 16 组动作（思考、处理、等待、完成、出错、待机微动作）；点头部/身体/尾巴互动，双击摸头，拖动悬空+落地，长按打开旧迷你面板（运行中会话 / 通知 / 用量与额度 / 余额 / 打开 App / 去充值）；贴边 5 秒缩进 45% 并虚化，完成/等待/出错自动探头；支持三档大小与减少动效；**App 在前台时自动收起**（不与首页角色同屏、不挡按钮）；错过的通知也会补提示（气泡/角标/横幅）
 - 🎨 **外观：皮肤与图标**：四套皮肤（默认 / 深潜夜航 / 海盐汽水 / 鲸落星海，各含明暗两套）——三套大肥鱼皮肤下首页换成角色 Hero + 动态背景（气泡/声呐环/星尘月盘的 30fps 上限动画），角色可点头部/身体/尾巴互动、长按开面板；App 图标 8 款（原图标 / 深海头像 / 贝壳徽章 / 月夜潮线 / 奶油贴纸 / 鲸邮票 / 霓虹灯牌 / 鲸尾剪影），用 `activity-alias` 切换，默认与原图标逐像素一致
@@ -68,10 +71,10 @@
 
 ## 安装（部署者 3 步）
 
-> ⚠️ **官方安装来源**：本仓库的 [GitHub Releases](https://github.com/201222-L/dsh-mobile-remote/releases)（`dsh-mobile-remote-vX.Y.Z.tgz` + `DSH-Remote-vX.Y.Z.apk`），以及作者维护的 `@polaris-l/dsh-mobile-remote`（仅旧版，未随新版发布）。
+> ⚠️ **官方安装来源**：本仓库的 [GitHub Releases](https://github.com/201222-L/dsh-mobile-remote/releases)（`dsh-mobile-remote-X.Y.Z.tgz` + `DSH-Remote-vX.Y.Z.apk`），以及作者维护的 `@polaris-l/dsh-mobile-remote`（仅旧版，未随新版发布）。
 > npm 上**其他 scope 下的同名包**（或版本号高于本仓库最新 Release 的包）属于第三方分发，不是本项目发布；用这些包时请一并说明版本号，否则没法按上游代码排查。
 
-> 🤖 **让 DSH 的 agent 自动安装**：直接告诉 agent「按本仓库 docs/06 安装 dsh-mobile-remote 插件」即可。agent 默认会采用下面的「方式一」，拉取的就是**当前正式版**（main 分支永远保持完整可发布状态，版本号与最新 Release 一致）。需要与手机 App 精确配对时，把依赖写成 `"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.0.0"`。
+> 🤖 **让 DSH 的 agent 自动安装**：直接告诉 agent「按本仓库 docs/06 安装 dsh-mobile-remote 插件」即可。agent 默认会采用下面的「方式一」，拉取的就是**当前正式版**（main 分支永远保持完整可发布状态，版本号与最新 Release 一致）。需要与手机 App 精确配对时，把依赖写成 `"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.6.0"`。
 
 ### 方式一：命令行 dsh web（web 版流程）
 
@@ -205,7 +208,7 @@ pushUrls:
 
 ## 兼容性
 
-- **DSH 版本**。开发分支覆盖 `0.2.2-rc.5` 与 `0.3.0-rc.4` 两代内核接口。后者是候选版，运行 npm 版需要 Node.js `^24.22.3 || >=26.13.1`。模型目录、轮次大纲与 Team 开关按宿主能力探测。详见 [兼容性与验证范围](docs/09-compatibility.md)。
+- **DSH 版本**。v3.6.0 已在 DSH Web 上验证 `0.2.2-rc.5` 与 `0.3.0-rc.4` 两代内核接口。后者是候选版，运行 npm 版需要 Node.js `^24.22.3 || >=26.13.1`。模型目录、轮次大纲与 Team 开关按宿主能力探测。详见 [兼容性与验证范围](docs/09-compatibility.md)。
 - **可选用量插件**。按需加载宿主已安装的 `dsh-codex-connect`。请根据宿主版本选择兼容的连接器。目前仅活动账号提供真实额度。
 - **平台（App）**：Android 7.0+ 全品牌（渲染 Impeller 自动回退；实测小米 17 Pro Max）；**iOS 未开发**（开发者无苹果设备，Dart 代码已平台无关，欢迎社区贡献，见 docs/09 §4）
 - **平台（桌面）**：Windows/macOS；命令行 dsh web 与桌面端均支持（纯 headless 形态插件静默无操作）
@@ -214,7 +217,7 @@ pushUrls:
 
 ## 版本与兼容
 
-- **版本号统一**：App 版本 = 插件版本 = git tag（如 `v3.0.0` = App 3.0.0+5 + 插件 3.0.0）。GitHub Releases 每个版本同时提供两个附件：`DSH-Remote-vX.Y.Z.apk`（手机装）与 `dsh-mobile-remote-vX.Y.Z.tgz`（电脑插件包，`pnpm add <路径>` 或 `npm install -g` 安装）。
+- **版本号统一**：App 版本 = 插件版本 = git tag（如 `v3.6.0` 对应 App `3.6.0+39` 和插件 `3.6.0`）。[GitHub Releases](https://github.com/201222-L/dsh-mobile-remote/releases) 提供 Android 安装包 `DSH-Remote-vX.Y.Z.apk`、电脑插件包 `dsh-mobile-remote-X.Y.Z.tgz` 和签名清单 `release-manifest.json`。
 - **版本差矩阵**（一句话：谁旧谁吃亏，但都不崩）：
 
 | 组合 | 结果 |
@@ -224,7 +227,7 @@ pushUrls:
 | App 新 + 插件旧 | ✅ 老功能正常，新功能提示升级 |
 | 破坏性变更 | ❌ 禁止——已发布接口只加字段（docs/08 约定） |
 
-- 插件源码按 git tag 锁定版本：`"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.0.0"`（不带 `#` 取最新）。
+- 插件源码按 git tag 锁定版本：`"dsh-mobile-remote": "github:201222-L/dsh-mobile-remote#v3.6.0"`（不带 `#` 取最新）。
 - 实际配对可在 App **设置 → 关于 → 版本**（`App vX · 插件 vY`）或环境诊断页对照。
 
 ## 文档
