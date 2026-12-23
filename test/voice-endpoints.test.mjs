@@ -70,6 +70,8 @@ class FakeRequest extends EventEmitter {
 		this.headers = { host: "127.0.0.1", "x-mobile-token": CONFIG.authToken, ...headers };
 		this.socket = { remoteAddress: "127.0.0.1" };
 	}
+	/** 真实 IncomingMessage 在读取器超限时调用 pause()；假请求只需保持可暂停。 */
+	pause() {}
 }
 
 /** 构造宿主语音服务夹具（provider view + controller + 调用记录）。 */
@@ -138,7 +140,10 @@ function createHarness(services = {}, options = {}) {
 		inject: options.inject ?? (() => {}),
 		waterfall: async () => "unavailable",
 	};
-	const dispose = apply(ctx, CONFIG, options.runtime ?? {});
+	// 默认不传第三参走生产 apply(ctx, config) 路径；只有显式注入 runtime 时才传 test seam。
+	const dispose = options.runtime === undefined
+		? apply(ctx, CONFIG)
+		: apply(ctx, CONFIG, options.runtime);
 	return {
 		route: routes.find((route) => route.path === "/m/api").handler,
 		logs,
@@ -271,6 +276,58 @@ test('bootstrap 的 speech 能力位：随宿主语音服务投影；无服务 f
 	} finally { none.clean(); }
 });
 
+test('真实 SSE hello 路径带 speech/voiceDiagnostics 能力位（与 bootstrap 同判据）', async () => {
+	const fixture = speechFixture();
+	const h = createHarness({ speechToText: fixture.speechToText, speechController: fixture.controller });
+	try {
+		const req = new FakeRequest('/m/api/events');
+		const res = new FakeResponse();
+		h.route(req, res);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const text = Buffer.concat(res.chunks).toString('utf8');
+		const helloLine = text.split('\n').find((line) => line.includes('"type":"hello"'));
+		assert.ok(helloLine, `SSE hello 必须已发送；实际：${text.slice(0, 200)}`);
+		const hello = JSON.parse(helloLine.replace(/^data:\s*/, ''));
+		assert.equal(hello.capabilities.speech.supported, true);
+		assert.equal(hello.capabilities.speech.reason, 'ok');
+		assert.deepEqual(hello.capabilities.speech.providers.map((p) => p.id), ['sensevoice-local']);
+		assert.deepEqual(hello.capabilities.voiceDiagnostics, { version: 1, supported: true });
+		res.destroy();
+	} finally { h.clean(); }
+});
+
+test('不传 runtime 时云端 ASR 走 globalThis.fetch 默认路径（test seam 不改变生产行为）', async () => {
+	const originalFetch = globalThis.fetch;
+	const calls = [];
+	const KEY = 'sk-default-fetch-secret';
+	globalThis.fetch = async (url, init) => {
+		calls.push({ url, init });
+		return {
+			ok: true,
+			status: 200,
+			json: async () => ({ request_id: 'r1', text: '默认路径结果', duration_ms: 100 }),
+		};
+	};
+	const credentials = { resolve: async () => ({ value: KEY }) };
+	const h = createHarness({ credentials });
+	try {
+		const res = await call(h.route, {
+			url: '/m/api/voice/transcribe',
+			method: 'POST',
+			body: { providerId: 'deepseek-cloud', audioBase64: WAV_B64 },
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.body.text, '默认路径结果');
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].url, 'https://api.deepseek.com/v1/tools/asr');
+		assert.equal(calls[0].init.headers.authorization, `Bearer ${KEY}`);
+		assert.ok(!JSON.stringify(res.body).includes(KEY));
+	} finally {
+		h.clean();
+		globalThis.fetch = originalFetch;
+	}
+});
+
 test('全部走全局鉴权门：无口令 → 401 auth-required（不执行任何语音动作）', async () => {
 	const fixture = speechFixture();
 	const h = createHarness({ speechToText: fixture.speechToText, speechController: fixture.controller });
@@ -313,6 +370,26 @@ test('transcribe：content-length 超体限 → 413 audio-too-large（不读 bod
 		});
 		assert.equal(res.status, 413);
 		assert.equal(res.body.error, 'audio-too-large');
+		assert.equal(fixture.calls.transcribe.length, 0);
+	} finally { h.clean(); }
+});
+
+test('transcribe：无 content-length/chunked 且 body 超过体限 → 413 payload-too-large（不调 provider）', async () => {
+	const fixture = speechFixture();
+	const h = createHarness({ speechToText: fixture.speechToText, speechController: fixture.controller });
+	try {
+		const raw = JSON.stringify({
+			providerId: 'sensevoice-local',
+			audioBase64: 'A'.repeat(9 * 1024 * 1024),
+		});
+		const res = await call(h.route, {
+			url: '/m/api/voice/transcribe',
+			method: 'POST',
+			headers: { 'content-length': undefined },
+			body: raw,
+		});
+		assert.equal(res.status, 413);
+		assert.equal(res.body.error, 'payload-too-large');
 		assert.equal(fixture.calls.transcribe.length, 0);
 	} finally { h.clean(); }
 });

@@ -53,6 +53,8 @@ class FakeRequest extends EventEmitter {
 		this.headers = { host: "127.0.0.1", "x-mobile-token": CONFIG.authToken, ...headers };
 		this.socket = { remoteAddress: "127.0.0.1" };
 	}
+	/** 真实 IncomingMessage 在读取器超限时调用 pause()；假请求只需保持可暂停。 */
+	pause() {}
 }
 
 function createHarness() {
@@ -177,6 +179,21 @@ test("声明 content-length 超 4KB → 413（不读 body、不写日志）", as
 			method: "POST",
 			headers: { "content-length": String(VOICE_DIAGNOSTIC_BODY_LIMIT + 1) },
 			body: diagnosticBody(),
+		});
+		assert.equal(res.status, 413);
+		assert.equal(res.body.error, "payload-too-large");
+		assert.equal(h.logs.some((entry) => entry.includes("voice-diagnostic")), false);
+	} finally { h.clean(); }
+});
+
+test("无 content-length/chunked 且 body 超 4KB → 413 payload-too-large（不写日志）", async () => {
+	const h = createHarness();
+	try {
+		const res = await call(h.route, {
+			url: "/m/api/voice/diagnostics",
+			method: "POST",
+			headers: { "content-length": undefined },
+			raw: JSON.stringify(diagnosticBody({ noise: "x".repeat(VOICE_DIAGNOSTIC_BODY_LIMIT + 64) })),
 		});
 		assert.equal(res.status, 413);
 		assert.equal(res.body.error, "payload-too-large");
