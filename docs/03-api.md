@@ -430,6 +430,7 @@
 - `permissionPreset` 为 `danger-full-access` 时 `confirmDanger` 必须为 `true`，否则 `400 { "error": "risk-confirmation-required" }`（与 PC 端 Full access 需显式确认风险一致）。
 - 权限写入走 PC 端同一路径（`permission/preset` + sandbox/approval 旋钮事件）。
 - `teamEnabled`（v3.4）为布尔值，切换**根会话**的智能体团队模式；休眠会话会先走与 `/send` 相同的恢复路径，恢复失败返回 `409 session-not-live`。语义、`config.teamMode` 字段与错误码见 §6.29。
+- **组合字段请求先校验后写（原子预检）**：同一次 POST 可同时携带模型/强度、`permissionPreset` 与 `teamEnabled`。服务端在**任何写操作之前**完成全部校验：模型/强度的静态规则（`provider`/`model` 成对、重置与设置的互斥、类型、只改强度时待生效模型的可确认性）、权限预设的可应用性与 `danger-full-access` 的 `confirmDanger`、`teamEnabled` 类型、团队能力位，以及团队路径所需的休眠会话恢复。任一校验失败按对应状态码（`400` / `404` / `409` / `422` / `503`）返回，不产生模型、权限或团队的部分变更；全部通过后按既有顺序「模型 → 权限 → 团队」执行。执行阶段内核调用失败仍按既有错误码返回（此时先前已成功的写不回滚，客户端应重新读取 `GET /session-config`）。
 - 模型选择会产生内核 `model/selection` 事件；`404 session-not-found` 通常表示会话不存在——但**请求带 `permissionPreset` 时，休眠（未挂载）会话也会 404**：权限预设需要本地 Session 对象才能 `applyPermissionPreset`，无法像模型/强度那样经内核 `selectModel` 对持久化会话生效（2026-10-04 补充）。
 ### 6.5 POST /m/api/sessions（新建会话）
 
@@ -2178,6 +2179,7 @@ retry-after: 5
 - 走内核 `ctx.agentTeams.setEnabled(agent, enabled)`（与 PC 端 `remote.agentTeams.setEnabled` 同一方法），**不**直接追加 `team/mode` 事件；
 - 内核要求**活着的根 Agent**：休眠会话先走与 `/send`、`/commands` 同一条 `agents.resume` 路径（带折叠出的模型，避免恢复时静默降级），再切换；恢复不出来 → `409 session-not-live`；
 - 子代理会话不拥有选择（内核 `TEAM_NOT_ROOT` 等错误码原样透传）：插件对 `header.origin === "subagent"` 的活会话直接不返回 `teamMode`，App 再按会话 `origin` 二次校验（休眠会话走这里），因此开关不会出现在子代理会话里；**fork 出来的独立会话只带 `parentSession`、没有 `origin`，它是新的根，照常可切换**；
+- 与模型/强度、`permissionPreset` 在同一 POST 组合提交时，服务端先完成全部预检（含本节的 `teamEnabled` 类型、团队能力位与休眠恢复）再写任何字段；预检失败返回对应错误码且不会改变模型、权限或团队设置（见 §6.4）。
 - 响应体与 GET 同形（`{ ok, sessionId, config }`），切换后即可看到新的 `config.teamMode`。
 
 **错误码**
