@@ -45,7 +45,7 @@
 | GET/POST | `/m/api/directories` | 目录浏览/新建文件夹 | 是 |
 | GET | `/m/api/diagnostics` | 环境诊断 | 是 |
 | GET | `/m/api/balance` | DeepSeek 官方余额 | 是 |
-| GET | `/m/api/account-usage` | 用量与额度（DeepSeek / Codex / OpenCode Go） | 是 |
+| GET | `/m/api/account-usage` | 用量与额度（DeepSeek / Codex / OpenCode Go；多账号只读投影） | 是 |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only） | 否（loopback） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设 | 是 |
 | GET/POST | `/m/api/llm-providers` | 模型提供商列表 / 保存配置（v2.6） | 是 |
@@ -330,7 +330,7 @@
 | POST | `/m/api/directories` | 新建文件夹（v2.1） |
 | GET | `/m/api/diagnostics` | 环境诊断（服务端端点实测，v2.1） |
 | GET | `/m/api/balance` | DeepSeek 官方余额（服务端代查，v2.1） |
-| GET | `/m/api/account-usage` | 用量与额度（服务端代查，v3.2） |
+| GET | `/m/api/account-usage` | 用量与额度（服务端代查，多账号只读投影，v3.2；GitHub #113） |
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
@@ -681,9 +681,9 @@
 - `commands.execute` 外层套 `AbortSignal.timeout(15000)`：15s 是**整个命令**的上限。`/compact` 之类会等一次完整的 LLM 摘要，长会话可能超时 → `504 commands-execute-failed`；客户端此时**不能断言失败**（结果未知）
 - `result` 为内核 settle 对象（`commandId` + `result.{kind,text}`），与 PC 端一致
 
-### 6.16 GET /m/api/account-usage（用量与额度，v3.2）
+### 6.16 GET /m/api/account-usage（用量与额度，v3.2；多账号只读投影，GitHub #113）
 
-服务端并发查询三个固定来源，凭据只在电脑端解析和使用；手机端只接收成功来源的脱敏投影。默认使用电脑进程内 60 秒快照；详情页顶部刷新使用 `?refresh=1` 绕过快照并发起一轮新的查询（2 秒内重复刷新受保护）。来源固定按 DeepSeek → Codex → OpenCode Go 排列，未配置/未登录来源不返回，已配置但本次查询失败的来源也不返回。
+服务端并发查询三个固定来源，凭据只在电脑端解析和使用；手机端只接收成功来源的脱敏投影。默认使用电脑进程内 60 秒快照；详情页顶部刷新使用 `?refresh=1` 绕过快照并发起一轮新的查询（2 秒内重复刷新受保护）。来源固定按 DeepSeek → Codex → OpenCode Go 排列，未配置/未登录来源不返回；**来源级**查询失败也不返回并计入 `failedCount`/`failures`。账号级失败（见下方 `accounts[]`）与来源级失败分层：账号级失败保留来源卡片、不隐藏来源、不计入 `failedCount`。
 
 ```json
 {
@@ -704,6 +704,23 @@
       "individualLimit": { "limit": "100", "used": "28", "remaining": "72", "remainingPercent": 72 }
     },
     { "id": "opencode-go", "title": "OpenCode Go", "kind": "quota",
+      "accounts": [
+        { "id": "acc-lab", "label": "personal-lab", "active": false, "available": true,
+          "windows": [
+            { "window": "5h", "remainingPercent": 38 },
+            { "window": "weekly", "remainingPercent": 62 },
+            { "window": "monthly", "remainingPercent": 88 }
+          ] },
+        { "id": "acc-work", "label": "work-main", "active": true, "available": true,
+          "windows": [
+            { "window": "5h", "remainingPercent": 91 },
+            { "window": "weekly", "remainingPercent": 83 },
+            { "window": "monthly", "remainingPercent": 76 }
+          ] },
+        { "id": "acc-archive", "label": "team-archive", "active": false, "disabled": true, "available": false },
+        { "id": "acc-team", "label": "team-shared", "active": false, "available": false,
+          "failure": "needs-relogin" }
+      ],
       "windows": [
         { "window": "5h", "remainingPercent": 91 },
         { "window": "weekly", "remainingPercent": 83 },
@@ -714,10 +731,23 @@
 }
 ```
 
-- Codex 通过 `dsh-codex-connect` 的 `OpenAICodexCredentialStore`、`openAICodexAuthStatus` 与 `readOpenAICodexRateLimits` 查询同一份当前活动账户快照；若 Codex 配置启用代理，额度请求复用其 `OpenAICodexProxyManager`，代理不可用时不直连；不读取/复制 OAuth 文件，不返回 token。
-- OpenCode Go 优先读取 `llm-pi-ai` 的 `opencode-go.apiKeyEnv`，其次读取 `llm-pi-ai/opencode-go` API-key record，再回退 `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY`；请求固定发送到官方 `GET https://opencode.ai/zen/go/v1/usage`，不接受任意 baseURL。`percent` 转换为 `remainingPercent = 100 - percent`，`rate-limited` 窗口仍保留并标记 `limited: true`。
-- `failedCount` 只统计“已配置但本次查询失败”的来源；未配置来源不算失败。`failedCount > 0` 时 App 显示汇总提示，不显示失败来源细节。
-- 查询快照在电脑进程内缓存 60 秒并共享并发请求；手动 `refresh=1` 的连点在 2 秒内复用快照；不写手机或电脑持久化文件。配额窗口不相加，有限 Credits 和个人消费上限分别展示。
+- **多账号 `accounts[]`（GitHub #113，可选字段）**：DeepSeek 永不返回该字段；Codex / OpenCode Go 在具备多账号能力时返回。旧 App 忽略该字段，仍读取来源顶层字段（活动账号摘要，保持 v3.1.5 兼容）；新 App 仅在 `accounts.length > 1` 时显示账号选择器，单账号/无 `accounts[]`（旧插件）沿用现有 UI。账号项字段：
+  - `id`：不透明稳定键、来源内唯一（Codex `accountKey`；OpenCode Go 设置的账号 `id`；OpenCode Go 合法历史 legacy 条目由 `apiKeyEnv` 派生稳定哈希 `legacy-<32hex>`）。OpenCode Go 普通 id 若含 ref、完整邮箱、token 或路径等敏感信息，服务端稳定不透明化为 `account-<32hex>`（保持投影唯一）；不得使用 token/凭据 ref 作为 id，也不返回 `apiKeyEnv` 原文。
+  - `label`：非空脱敏显示名（Codex `displayName`；OpenCode Go `account.name`，空名或会泄露 ref 时回退 `Account N`）。显示名含完整邮箱时就地遮罩（先脱敏再截断）：本地部分保留前 2 字符 + `••`、域名保留，如 `ahu.marktrue@qq.com` → `ah••@qq.com`；本地部分仅 2/1 字符时只保留 1/0 字符，确保不出现完整本地部分；非邮箱名（如 `Opencode-HomePC`/`work-main`）保持原样，同前缀邮箱账号仍由唯一 `id` 区分。若 label 遮罩后仍含 ref、token 或路径等敏感内容，则用 `Account N` 序号兜底。
+  - `maskedEmail`（可选，Codex）：脱敏邮箱；上游若意外给出完整邮箱，服务端兜底遮罩，响应绝不出现完整邮箱。
+  - `active`：bool，每来源至多一个 `true`（Codex 取插件 `active`；OpenCode Go 按 0.7.3 `previewRefOf` 公式：`A=accounts`、`E=A.filter(x => x.enabled !== false)`、`r=apiKeyEnv || "OPENCODE_API_KEY"`、`a=A.find(x => x.apiKeyEnv === r) ?? A[0]`、`p=E.find(x => x.apiKeyEnv === a.apiKeyEnv) ?? E[0]`，仅 `p` 标 `active:true`；停用账号永不为 active，`E` 为空（全停用）时没有任何 active、不回退首项；活动判定不依赖额度成功与否）。
+  - `available`：bool；成功账号为 `true`，可带与来源顶层同构的 `windows` / `credits?` / `individualLimit?`；失败/占位账号为 `false` 且不带配额字段。OpenCode Go **停用账号**固定为 `{id,label,active:false,disabled:true,available:false}`（不查询、无 `failure`/`windows`/`credits`/`individualLimit`）；启用账号省略 `disabled` 字段。
+  - `failure`：稳定原因码（成功省略）：`unsupported-multi-account`（Codex 非活动账号占位）| `needs-relogin`（Codex 重新登录）| `missing-credential`（无可用凭据）| `timeout`（查询超时）| `provider-unavailable`（其它错误统一归入；不返回原始异常、HTTP 原文、路径或凭据）；停用账号不带 `failure`（由 `disabled` 表达，不伪造失败）。
+  - 查看只读：服务端不调用 activate/写接口，不改变宿主活动账号；App 切换账号只改变卡片展示，不发起写请求、不持久化选择。
+  - **停用账号（OpenCode Go，GitHub #113）**：配置了多账号（`accounts` 非空）时始终返回来源与按设置顺序排列的 `accounts[]`；仅 `enabled !== false` 的启用账号进入凭据解析/查询队列（停用账号不调 credentials、不 fetch、不占并发/预算/超时）；停用账号永远 `{id,label,active:false,disabled:true,available:false}`、无配额与 `failure` 字段；全停用时仍返回来源、全部条目停用、无 active、无顶层配额字段、不置 `source.available=false`、不回退旧单凭据链；账号级失败与停用均不计 `failedCount`、不触发 partial；App 所有徽标/触发区/语义/正文先判 `disabled`（显示「已停用 / Disabled」+ 固定中性说明，停用账号可选但非按钮禁用，无 active 时不生成点名只读提示）。
+- **账号级失败隔离**：账号级失败（含活动账号失败但来源仍可枚举、其它账号占位、全部账号失败）不隐藏来源、不计入 `failedCount`、不触发 App 来源级 `partial` 横幅，来源顶层配额字段可省略（仅活动账号成功时填充）；`accounts[]` 全量列出。整个来源不可枚举/读取失败（如设置不可读、账号配置非法等非账号级异常）仍按来源级失败处理：计入 `failedCount`/`failures`、不返回 source、不缓存。旧插件无 `accounts[]` 或无 `captured.accounts()` 时沿用现有来源级语义，不虚构 `accounts`。
+- Codex 通过 `dsh-codex-connect` 的 `OpenAICodexCredentialStore`、`openAICodexAuthStatus`、`captured.accounts()` 与 `readOpenAICodexRateLimits` 读取：适配层预留多账号列表，**仅活动账号有额度**；非活动账号返回 `available:false, failure:"unsupported-multi-account"`（可选中但 UI 显示中性解释），不调用 `activate`。若 Codex 配置启用代理，额度请求复用其 `OpenAICodexProxyManager`，代理不可用时不直连；不读取/复制 OAuth 文件，不返回 token。**宿主级代理配置错误**（读不到宿主设置 / 未提供代理管理器 / 已启用但未配置地址）保持来源级失败语义与原有具体 `failedReason` 文案（计入 `failedCount`、不缓存、不返回 source/accounts），不降级为账号级；额度请求期间的活动账号失败（reauth/超时/HTTP/网络）映射为账号级 `needs-relogin`/`timeout`/`provider-unavailable` 并保留来源。旧插件/无合法 `accountKey` 的 `accounts()` 走 legacy 分支时保留顶层 `account` 标签（`displayName`/脱敏 `maskedEmail`）；插件缺失/未登录/无账号/旧版无 `accounts()` 时保持原来源级语义。
+- **Codex 范围限制（GitHub #113）**：当前 `dsh-codex-connect` 公开接口仅暴露活动账号额度，非活动账号只列出账号占位（`available:false, failure:"unsupported-multi-account"`），不查询其真实额度、不切换宿主活动账号；因此 **GitHub #113 的 Codex 非活动账号真实额度子项尚未完成**，待上游提供只读枚举/按账号额度接口后补齐（不得以 Placeholder 冒充额度）。
+- OpenCode Go 多账号对齐 dsh-opencode-go **0.7.3** 的 `accountsOf` / `previewRefOf` 契约（0.7.3 起不再合成 legacy 活跃账号、保留设置顺序、不移动）：读取设置行 `opencode-go`（profile 插件条目 id / `dsh-opencode-go` 插件设置命名空间，宿主 `settings.describe()` 以其为 `ns`；该行不存在时兼容回退旧迁移 id `llm-opencode-go`，两行并存时以 `opencode-go` 为准且不合并；设置读取本身失败仍按来源级失败）的 `accounts: [{id,name,apiKeyEnv,plan...}]`：`accountsOf = accounts ?? []`，`accounts` 非空时保留设置顺序、不移动、不合成（恰好 20 项且顶层 ref 未命中仍合法）；宽容旧 `plan`/`participateInSubagentPool` 及其它无关旧字段（忽略不透传）；接受合法历史 `legacy:<自身ref>` 条目（仅该条目容许空 `name`，响应 `id` 沿用稳定哈希 `legacy-<32hex>`），普通/新账号不要求 legacy 前缀且非空 `name` 必填。严格拒绝仍保留并来源级失败（`provider-unavailable` 稳定文案，不查凭据/不 fetch、不泄露原文）：设置/元素非对象、`accounts` 非数组、>20、重复 id/ref、非法 `apiKeyEnv`/ref（沿用现有正则与保留名限制）、非法 id（空/空白/控制字符/>128）、`name` 非字符串/>80/空白（合法历史 legacy 除外）、`enabled` 存在但非 boolean、顶层 ref 非空非法。活动账号按 `previewRefOf`（见 `active` 字段）：命中非首项保持原顺序；`apiKeyEnv` 未命中回退 `accounts[0]`；命中的是停用账号时回退首个启用账号；`E` 为空无 active。每个启用账号按自身 `apiKeyEnv` 独立解析宿主机凭据（credentials service，环境变量兜底；未上手机），并发 ≤4 请求固定官方 `GET https://opencode.ai/zen/go/v1/usage`，单账号超时 15 秒、整体预算 60 秒（到预算未完成账号按账号级 `timeout` 收口）；缺凭据 → `missing-credential`、超时/预算到期 → `timeout`、其它失败 → `provider-unavailable`；`percent` 转为 `remainingPercent = 100 - percent`，`rate-limited` 保留并标 `limited: true`；绝不接受可配置 baseURL。顶层配额仅复制 active 账号成功结果的 `windows`（不合计）；active 失败/不存在/停用时省略。`accounts` 缺失/null/空数组或旧宿主才退化原单凭据路径：先尊重设置行 `apiKeyEnv`（省略默认 `OPENCODE_API_KEY`），再回退旧 `llm-pi-ai` `opencode-go.apiKeyEnv` / `llm-pi-ai/opencode-go` API-key record / `OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` 链，保持原有来源级失败语义。安全：普通 id/label 也不回显 ref、完整邮箱、token 或路径；危险 id 稳定不透明化为 `account-<32hex>`，危险 label 用 `Account N`；所有 ref（含未命中顶层）不外泄；保留邮箱脱敏（`ah••@qq.com`）。
+- **超时预算与旧客户端兼容**：OpenCode Go 多账号查询单账号超时 15 秒、并发 ≤4、整体预算 60 秒（`OPENCODE_MULTI_ACCOUNT_BUDGET_MS`）；App `accountUsage` 默认客户端超时 90 秒（`Api.accountUsage`），大于服务端预算以避免客户端先超时。已知旧 App 降级形态：新后端在活动账号失败时仍保留 source 且 `failedCount=0`，但省略顶层配额字段；旧 App 忽略 `accounts[]` 会显示空配额卡片（无失败提示、不崩溃），账号级失败提示仅新 App 展示（不要求改旧 App）。`disabled`/`available:false` 对不认识该字段的旧版 App 可能显示为普通不可用账号；全停用时旧客户端同样显示空配额卡（不伪造 `failure`、不要求改旧 App）。实现对齐 `dsh-opencode-go` 0.7.3（多账号契约）与 `dsh-codex-connect` 0.2.0-alpha.21 的公开 API；能力按公开 API 是否存在探测，不依赖版本号硬编码。
+- `failedCount` 只统计“已配置但本次查询失败”的**来源级**失败；未配置来源、账号级失败与停用账号不算失败。`failedCount > 0` 时 App 显示汇总提示，不显示失败来源细节。
+- 查询快照在电脑进程内缓存 60 秒并共享并发请求；手动 `refresh=1` 的连点在 2 秒内复用快照、超过 2 秒重新读取设置并**仅查询启用账号**（停用账号永不查询、不占凭据/预算）；旧缓存到期前可能展示上次结果，`refresh=1` 才重读设置；**账号级失败/停用快照（`failedCount === 0`）仍缓存 60 秒**，来源级失败（`failedCount > 0`）不缓存并清掉旧快照；整份快照查询完成后原子替换。不写手机或电脑持久化文件。配额窗口不相加，有限 Credits 和个人消费上限分别展示。
+- 安全：响应与日志不包含 token、密钥、凭据 ref、`apiKeyEnv` 原文、完整邮箱、原始异常/HTTP 原文或本机路径；普通 id/label 也不得回显 ref、完整邮箱、token 或路径（危险 id 稳定不透明化、危险 label 用 `Account N` 序号兜底）；账号标签使用插件/设置提供的安全投影。
 - HTTP 错误只返回通用 `502 account-usage-failed`（单来源失败不会使整体请求失败）。
 
 **桌面宠物面板消费语义（v3.2）**：原生桌面宠物面板把本端点当作「展开时按需读取」的快照——每次展开面板最多触发一次查询（客户端 2 分钟节流，不并入面板打开期间的 5 秒轮询，也不做后台周期轮询）；成功快照在进程内保留，失败时沿用旧值并标注相对时间；投影不可用（旧插件 404 / 未配置 / 全部失败）时，面板整体降级为原有的单行 DeepSeek 余额。面板按「一个来源一行」渲染：金额来源保留文字（CNY 优先），配额来源只显示主 bucket 窗口的细条与颜色、不出百分比数字，每个进度条上方居中显示窗口短标签（5h / 每周 / 每月，与详情页窗口语义一致）；附加 bucket（服务端命名的 `名称 · 5h`）与账户身份不出现 overlay 面板，详情页仍是完整信息入口（`displayName`/`maskedEmail`、Credits、个人消费上限、重置时间）。

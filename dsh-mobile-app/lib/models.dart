@@ -315,6 +315,7 @@ class UsageSource {
   final UsageAccount? account;
   final UsageCredits? credits;
   final UsageIndividualLimit? individualLimit;
+  final List<UsageSourceAccount> accounts;
 
   const UsageSource({
     required this.id,
@@ -327,6 +328,7 @@ class UsageSource {
     this.account,
     this.credits,
     this.individualLimit,
+    this.accounts = const [],
   });
 
   factory UsageSource.fromJson(Map<String, dynamic> j) {
@@ -334,6 +336,7 @@ class UsageSource {
     final rawAccount = j['account'];
     final rawCredits = j['credits'];
     final rawLimit = j['individualLimit'];
+    final rawAccounts = j['accounts'];
     final id = _text(j['id']) ?? '';
     return UsageSource(
       id: id,
@@ -357,6 +360,16 @@ class UsageSource {
       individualLimit: rawLimit is Map
           ? UsageIndividualLimit.fromJson(Map<String, dynamic>.from(rawLimit))
           : null,
+      accounts: rawAccounts is List
+          ? rawAccounts
+                .whereType<Map>()
+                .map(
+                  (e) => UsageSourceAccount.fromJson(
+                    Map<String, dynamic>.from(e),
+                  ),
+                )
+                .toList()
+          : const [],
     );
   }
 
@@ -397,6 +410,72 @@ class UsageAccount {
     displayName: _text(j['displayName']),
     maskedEmail: _text(j['maskedEmail']),
   );
+}
+
+/// GitHub #113：多账号来源的账号投影（只读；凭据/ref/token 永不下发）。
+///
+/// 成功账号带与顶层同构的配额字段；失败/占位账号带稳定 `failure` 码且不带配额字段。
+class UsageSourceAccount {
+  final String id;
+  final String label;
+  final String? maskedEmail;
+  final bool active;
+  final bool available;
+  /// GitHub #113：电脑端停用的账号（dsh-opencode-go 0.7.3 `enabled:false` 投影）；仅 JSON true 生效。
+  final bool disabled;
+  final String? failure;
+  final List<UsageWindow> windows;
+  final UsageCredits? credits;
+  final UsageIndividualLimit? individualLimit;
+
+  const UsageSourceAccount({
+    required this.id,
+    required this.label,
+    this.maskedEmail,
+    this.active = false,
+    this.available = true,
+    this.disabled = false,
+    this.failure,
+    this.windows = const [],
+    this.credits,
+    this.individualLimit,
+  });
+
+  factory UsageSourceAccount.fromJson(Map<String, dynamic> j) {
+    final rawFailure = _text(j['failure']);
+    final failure = rawFailure == null || rawFailure.trim().isEmpty
+        ? null
+        : rawFailure.trim();
+    final rawEmail = _text(j['maskedEmail']);
+    final rawWindows = j['windows'];
+    final rawCredits = j['credits'];
+    final rawLimit = j['individualLimit'];
+    return UsageSourceAccount(
+      id: _text(j['id']) ?? '',
+      label: _text(j['label']) ?? '',
+      maskedEmail: rawEmail == null || rawEmail.trim().isEmpty
+          ? null
+          : rawEmail.trim(),
+      active: j['active'] == true,
+      available: j['available'] is bool
+          ? j['available'] as bool
+          : failure == null,
+      disabled: j['disabled'] == true,
+      failure: failure,
+      windows: rawWindows is List
+          ? rawWindows
+                .whereType<Map>()
+                .map((e) => UsageWindow.fromJson(Map<String, dynamic>.from(e)))
+                .toList()
+          : const [],
+      credits: rawCredits is Map
+          ? UsageCredits.fromJson(Map<String, dynamic>.from(rawCredits))
+          : null,
+      individualLimit: rawLimit is Map
+          ? UsageIndividualLimit.fromJson(Map<String, dynamic>.from(rawLimit))
+          : null,
+    );
+  }
 }
 
 class UsageCredits {
