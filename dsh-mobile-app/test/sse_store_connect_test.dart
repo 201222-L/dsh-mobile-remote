@@ -21,7 +21,24 @@ void main() {
     // 绑定默认把所有 HTTP 请求短路成 400，loopback 假服务端必须显式恢复真实 HttpClient
     HttpOverrides.global = null;
     SharedPreferences.setMockInitialValues({});
-    host = await SseTestHost.start();
+    // /api/bootstrap 与 hello 同判据：真实宿主都会声明 speech/voiceDiagnostics；测试桩
+    // 若只回 `{ok:true}`，hello 后的 collectUrls→absorbBootstrap 会把语音能力清掉。
+    final bootstrapCaps = {
+      'speech': {
+        'supported': true,
+        'reason': 'ok',
+        'maxAudioBytes': 4 * 1024 * 1024,
+        'maxDurationSeconds': 120,
+        'providers': [],
+      },
+      'voiceDiagnostics': {'version': 1, 'supported': true},
+    };
+    host = await SseTestHost.start(respond: (uri) {
+      if (uri.path.endsWith('/bootstrap')) {
+        return {'ok': true, 'capabilities': bootstrapCaps};
+      }
+      return {'ok': true};
+    });
     api.baseUrl = 'http://127.0.0.1:${host.server.port}';
     api.token = '';
   });
@@ -44,6 +61,14 @@ void main() {
       'type': 'hello',
       'capabilities': {
         'eventTimeline': {'detail': true},
+        'speech': {
+          'supported': true,
+          'reason': 'ok',
+          'maxAudioBytes': 4 * 1024 * 1024,
+          'maxDurationSeconds': 120,
+          'providers': [],
+        },
+        'voiceDiagnostics': {'version': 1, 'supported': true},
       },
     });
     await waitFor(() => store.connState == 'connected', label: 'connState=connected');
@@ -66,6 +91,8 @@ void main() {
     expect(msg.data?['text'], '你好');
     expect(store.connState, 'connected');
     expect(host.sseConnections, 1);
+    expect(api.voiceCapabilities.supported, isTrue);
+    expect(api.voiceDiagnosticsSupported, isTrue);
   });
 
   test('hello 携带 hostId 时更新宿主身份；缺字段不主动清空', () async {
@@ -75,6 +102,57 @@ void main() {
     expect(api.hostIdentity, 'host-new');
     store.injectFrame({'type': 'hello', 'capabilities': {}});
     expect(api.hostIdentity, 'host-new', reason: '旧插件缺 hostId 不能清掉已绑定身份');
+  });
+
+  test('Store hello 帧应用 speech/voiceDiagnostics；缺失清除、disposeBridge 清空 voice 能力', () async {
+    final store = AppStore(apiClient: api);
+    addTearDown(store.disposeBridge);
+    final speech = {
+      'supported': true,
+      'reason': 'ok',
+      'maxAudioBytes': 4 * 1024 * 1024,
+      'maxDurationSeconds': 120,
+      'providers': [
+        {
+          'id': 'deepseek-cloud',
+          'name': 'DeepSeek ASR (cloud)',
+          'location': 'cloud',
+          'languages': ['auto', 'zh'],
+          'preparation': 'ready',
+          'configured': true,
+        },
+      ],
+    };
+    // 走 Store 的真实 hello 处理分支（与 SSE 客户端 _onFrame 同一入口）；真实 SSE
+    // 传输由本文件其它用例覆盖，这里直接验证 hello 的权威覆盖/缺失清 false 与 dispose 清空。
+    store.injectFrame({
+      'type': 'hello',
+      'capabilities': {
+        'speech': speech,
+        'voiceDiagnostics': {'version': 1, 'supported': true},
+      },
+    });
+    expect(api.voiceCapabilities.supported, isTrue);
+    expect(api.voiceDiagnosticsSupported, isTrue);
+    expect(api.voiceCapabilities.providers.map((p) => p.id), contains('deepseek-cloud'));
+
+    // 同一连接的后续 hello 是权威：缺失字段必须清 false，不能残留 true。
+    store.injectFrame({'type': 'hello', 'capabilities': {}});
+    expect(api.voiceCapabilities.supported, isFalse);
+    expect(api.voiceDiagnosticsSupported, isFalse);
+
+    // 重新声明后关闭 bridge/连接失效，必须立即清空（fail-closed）。
+    store.injectFrame({
+      'type': 'hello',
+      'capabilities': {
+        'speech': speech,
+        'voiceDiagnostics': {'version': 1, 'supported': true},
+      },
+    });
+    expect(api.voiceDiagnosticsSupported, isTrue);
+    store.disposeBridge();
+    expect(api.voiceCapabilities.supported, isFalse);
+    expect(api.voiceDiagnosticsSupported, isFalse);
   });
 
   test('connect() 里的帧不会因为 store 未配置 sessionId 而丢', () async {

@@ -24,6 +24,44 @@ void main() {
       });
       expect(api.voiceDiagnosticsSupported, false);
     });
+
+    test('连接失效/切换宿主清空语音能力位（不残留 true）', () {
+      final api = Api();
+      api.applyCapabilities({
+        'speech': {
+          'supported': true,
+          'reason': 'ok',
+          'maxAudioBytes': 4194304,
+          'maxDurationSeconds': 120,
+          'providers': [
+            {
+              'id': 'deepseek-cloud',
+              'name': 'DeepSeek ASR (cloud)',
+              'location': 'cloud',
+              'languages': ['auto'],
+              'preparation': 'ready',
+              'configured': true,
+            },
+          ],
+        },
+        'voiceDiagnostics': {'version': 1, 'supported': true},
+      });
+      expect(api.voiceCapabilities.supported, true);
+      expect(api.voiceDiagnosticsSupported, true);
+
+      api.invalidateConnection();
+      expect(api.voiceCapabilities.supported, false);
+      expect(api.voiceDiagnosticsSupported, false);
+
+      api.applyCapabilities({
+        'speech': {'supported': true, 'providers': []},
+        'voiceDiagnostics': {'supported': true},
+      });
+      expect(api.voiceCapabilities.supported, true);
+      api.resetHostProjection();
+      expect(api.voiceCapabilities.supported, false);
+      expect(api.voiceDiagnosticsSupported, false);
+    });
   });
 
   group('numeric code → Android 常量名', () {

@@ -199,7 +199,12 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   int connectionGeneration = 0;
   int _connectionEpoch = 0;
   int get connectionEpoch => _connectionEpoch;
-  void invalidateConnection() => _connectionEpoch++;
+  void invalidateConnection() {
+    _connectionEpoch++;
+    // 语音能力位属于当前连接：连接失效/关闭 bridge 时先清空，等待新连接 hello/bootstrap
+    // 重新声明；旧宿主/缺失字段不能再沿用上一连接的 true（fail-closed）。
+    resetVoiceCapabilities();
+  }
   String get connectionIdentity => sha256.convert(utf8.encode(
     '$profileId\u0000$hostIdentity\u0000$baseUrl\u0000$path\u0000$token',
   )).toString();
@@ -302,6 +307,13 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
         capabilities is Map &&
         capabilities['voiceDiagnostics'] is Map &&
         (capabilities['voiceDiagnostics'] as Map)['supported'] == true;
+  }
+
+  /// 清空语音能力位（连接失效/关闭 bridge/切换宿主时），不触碰其它既有能力位。
+  void resetVoiceCapabilities() {
+    voiceCapabilities = const VoiceCapabilities();
+    voiceDiagnosticsSupported = false;
+    _voiceCatalogFailure = '';
   }
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
@@ -501,9 +513,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     toolCardsCapabilities = const ToolCardsCapabilities();
     turnTailCapabilities = const TurnTailCapabilities();
     holdCapabilities = null;
-    voiceCapabilities = const VoiceCapabilities();
-    voiceDiagnosticsSupported = false;
-    _voiceCatalogFailure = '';
+    resetVoiceCapabilities();
     fileRangeSupported = false;
     releaseUpdatesSupported = false;
     pairedAppBuild = null;
