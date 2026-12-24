@@ -3,6 +3,9 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <!-- 扫码连接（桌面端二维码） -->
     <uses-permission android:name="android.permission.CAMERA"/>
+    <!-- 语音输入（三种方式共用的唯一运行时权限；系统 SpeechRecognizer 同样需要）。
+         只在前台录音，不申请麦克风前台服务（切后台即停）。 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
     <!-- 悬浮球（v2.7）：悬浮窗 + 前台服务 + 通知 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -186,11 +189,17 @@
          https://developer.android.com/training/package-visibility and
          https://developer.android.com/reference/android/content/Intent#ACTION_PROCESS_TEXT.
 
-         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin. -->
+         In particular, this is used by the Flutter engine in io.flutter.plugin.text.ProcessTextPlugin.
+
+         targetSdk 30+ 时必须声明 RecognitionService 的可见性，否则部分机型
+         探不到系统语音识别服务（SpeechRecognizer.createSpeechRecognizer 文档）。 -->
     <queries>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService"/>
         </intent>
     </queries>
 </manifest>
