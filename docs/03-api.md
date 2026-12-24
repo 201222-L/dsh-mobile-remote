@@ -2585,7 +2585,7 @@ retry-after: 5
 
 - **校验顺序（全部在调用 provider 之前）**：显式 `providerId` 必须是本次 roster 成员 → body 体限 → canonical base64 → 规范 WAV/时长 → 可选 `language` 合法性（非空、≤ 32、若 provider 声明 languages 则必须被接受）→ provider 处于 `ready`/`standby` 准备阶段 → 并发闸门 → provider 调用。任何一步失败都不会把音频送去识别。
 - **音频格式（唯一）**：16 kHz、单声道、PCM16、16-bit、byteRate 32000、RIFF/WAVE/fmt/data 头与长度一致、`(len-44) % 2 === 0` 的规范 WAV。`audioBase64` 必须是**canonical base64**（`Buffer.from(decoded).toString('base64') === encoded`）；非规范/截断/超长均拒绝。`language` 本轮 App 通常不传（由宿主默认 `auto`）；传了必须合法。
-- **体限**：`voiceBodyLimit(maxAudioBytes) = min(16 MiB, max(8 MiB, ceil(maxAudioBytes * 4 / 3) + 8192))`；`maxAudioBytes` 取宿主上限、默认 4 MiB。带 `content-length` 超过端点体限时先回 `413 audio-too-large`；无 `content-length`/chunked 时由读取器按同一体限拦截，超限回 `413 payload-too-large`（通用请求体上限错误）。音频字节本身超过 `maxAudioBytes` 仍回 `413 audio-too-large`（或上游 413 映射）。
+- **体限**：`voiceBodyLimit(maxAudioBytes) = min(16 MiB, max(8 MiB, ceil(maxAudioBytes * 4 / 3) + 8192))`；`maxAudioBytes` 取宿主上限、默认 4 MiB。带 `content-length` 超过端点体限时先回 `413 audio-too-large`；无 `content-length`/chunked 时由读取器按同一体限拦截，超限回 `413 payload-too-large`（通用请求体上限错误）；适配器层检测到编码后 `audioBase64` 超过端点体限也回 `413 audio-too-large`（HTTP 读取器先拦截时仍为 `413 payload-too-large`）；**解码后的音频字节超过 `maxAudioBytes` 属于 `validateTranscriptionRequest` 的音频校验失败，回 `400 invalid-audio`（不是 413；`test/voice-capabilities.test.mjs` 已有该断言）**；上游返回 413 时映射为 `413 audio-too-large`。
 - **并发/取消/超时**：全进程同时转写上限 2，超出 `409 busy`（不排队）；客户端断开或宿主卸载通过 `AbortSignal` 中止在飞调用（无响应）；取消准备走 `prepare/cancel`，不等同于断开。provider 自己负责转发时长边界；云端单次调用另有 180 s 兜底超时（`504 upstream-timeout`）。
 - **结果**：只输出 `text`（≤ 20000 字符；空串是合法“未识别到语音”）、`audioSeconds`、`inferenceSeconds`；不返回音频、provider 原文、URL 或凭据。转写**不幂等**：一次请求 = 一次 provider 调用；失败**不自动重试、不切换 provider**。
 - **无 `speechController` 时**：云端 `deepseek-cloud` 可走 adapter 直连（不经过宿主 controller）；host-local 仍 `503 speech-service-missing`（fail-closed）；输入校验/体限/并发/错误码不变。
@@ -2629,12 +2629,12 @@ App → 宿主的**只读**系统识别失败摘要：只写宿主一行日志�
 | 400 | `bad-request` | JSON 体无效/缺参（`readJson` 通用错误） |
 | 400 | `unknown-provider` | `providerId` 缺失/不在 roster/语言不被 provider 接受 |
 | 400 | `provider-not-preparable` | 云端或无准备能力的 provider 被请求 prepare |
-| 400 | `invalid-audio` | 非 canonical base64、非规范 WAV、音频校验失败（含上游 400 映射） |
+| 400 | `invalid-audio` | 非 canonical base64、非规范 WAV、解码后音频字节超过 `maxAudioBytes`、其它音频校验失败（含上游 400 映射） |
 | 400 | `audio-too-long` | 音频时长超过 `maxDurationSeconds` |
 | 400 | `invalid-diagnostic` | 诊断体解析/白名单校验失败 |
 | 409 | `provider-unprepared` | provider 尚未 ready/standby（含上游“not prepared”映射） |
 | 409 | `busy` | 转写并发达到全进程上限 2 |
-| 413 | `audio-too-large` | 转写音频字节超限（显式 `content-length` 体限预检、音频 base64 超限或上游 413 映射） |
+| 413 | `audio-too-large` | 显式 `content-length` 超过端点体限预检、编码后 `audioBase64` 超过端点体限，或上游 413 映射（**不是解码后音频字节超过 `maxAudioBytes`，后者为 400 invalid-audio**） |
 | 413 | `payload-too-large` | 请求体超过读取器上限：诊断 > 4 KiB（含无 `content-length`/chunked），以及转写无 `content-length` 时超过端点体限 |
 | 429 | `diagnostic-rate-limited` | 诊断限流（带 `Retry-After`） |
 | 502 | `credentials-missing` / `credentials-invalid` | 云端 Key 缺失或上游 401/403 |

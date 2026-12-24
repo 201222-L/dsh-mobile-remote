@@ -283,9 +283,13 @@ test('真实 SSE hello 路径带 speech/voiceDiagnostics 能力位（与 bootstr
 		const req = new FakeRequest('/m/api/events');
 		const res = new FakeResponse();
 		h.route(req, res);
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		const text = Buffer.concat(res.chunks).toString('utf8');
-		const helloLine = text.split('\n').find((line) => line.includes('"type":"hello"'));
+		let text = '';
+		let helloLine;
+		for (let attempt = 0; attempt < 50 && !helloLine; attempt += 1) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			text = Buffer.concat(res.chunks).toString('utf8');
+			helloLine = text.split('\n').find((line) => line.includes('"type":"hello"'));
+		}
 		assert.ok(helloLine, `SSE hello 必须已发送；实际：${text.slice(0, 200)}`);
 		const hello = JSON.parse(helloLine.replace(/^data:\s*/, ''));
 		assert.equal(hello.capabilities.speech.supported, true);
