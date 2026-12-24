@@ -25,6 +25,12 @@ import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
 import '../fmt.dart';
+import '../voice_flow.dart';
+import '../voice_input.dart';
+import '../voice_native.dart';
+import '../voice_prefs.dart';
+import '../voice_settings.dart';
+import '../widgets/voice_settings_card.dart';
 import 'host_settings_screen.dart';
 import 'sheets.dart';
 import 'providers_screen.dart';
@@ -425,10 +431,15 @@ String buildDiagnosticsText(Map<String, dynamic>? d) {
 class SettingsScreen extends StatefulWidget {
   final AppStore store;
   final Future<void> Function() onReconfigure;
+  /// 语音方式设置的能力来源（测试注入假实现；生产用原生通道）。
+  final VoicePlatform? voicePlatform;
+  final VoicePrefs? voicePrefs;
   const SettingsScreen({
     super.key,
     required this.store,
     required this.onReconfigure,
+    this.voicePlatform,
+    this.voicePrefs,
   });
 
   @override
@@ -448,6 +459,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _bubbleOn = false; // 悬浮球开关状态（与服务实际运行状态同步）
   bool _keepAliveOn = false; // 后台保活（常驻通知）开关，默认关
   Timer? _diagTimer; // 设置页打开时每 5s 刷新原生轮询状态
+  // 语音识别方式（与语音面板同一份偏好/能力投影）。
+  VoiceFlow? _voiceFlow;
+  bool _voiceCloudConsentGiven = false;
+  bool _voiceSettingsLoading = true;
+  String _voiceConnState = '';
 
   @override
   void initState() {
@@ -456,8 +472,69 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _loadAppVersion();
     _initBubbleState();
     _initKeepAliveState();
+    _voiceConnState = widget.store.connState;
+    unawaited(_initVoiceSettings());
     // 连接状态等 store 变化实时刷新（修复：旧版离开页面重进才能看到状态更新）
     widget.store.addListener(_onStoreChanged);
+  }
+
+  /// 设置页的语音方式 flow（与 ChatScreen 各建一个实例，共享同一份 VoicePrefs 偏好；
+  /// 方式变更通过 VoicePrefs.methodRevision 双向同步）。
+  Future<void> _initVoiceSettings() async {
+    final flow = VoiceFlow(
+      api: widget.store.api,
+      platform: widget.voicePlatform ?? const MethodChannelVoicePlatform(),
+      prefs: widget.voicePrefs ?? const VoicePrefs(),
+    );
+    // 立即持有引用：init 尚未完成时页面被销毁，dispose 也能取消能力探测定时器。
+    _voiceFlow = flow;
+    try {
+      await flow.init();
+      _voiceCloudConsentGiven = await flow.cloudConsentGiven();
+    } catch (_) {
+      // 能力/偏好读取失败：保留卡片但显示 fail-closed 状态，文字输入不受影响。
+    }
+    if (!mounted) {
+      if (identical(_voiceFlow, flow)) _voiceFlow = null;
+      flow.dispose();
+      return;
+    }
+    setState(() => _voiceSettingsLoading = false);
+  }
+
+  Future<void> _refreshVoiceSettings() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    await flow.refreshSystemCapability();
+    // 手动刷新/连接建立时必须现取（忽略失败退避窗口）。
+    await flow.refreshCatalog(force: true);
+    final consent = await flow.cloudConsentGiven();
+    if (!mounted) return;
+    setState(() => _voiceCloudConsentGiven = consent);
+  }
+
+  Future<void> _selectVoiceMethod(VoiceMethod method) async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    final changed = await flow.chooseMethod(method);
+    if (!mounted) return;
+    if (!changed) {
+      showToast(
+        context,
+        L10n.t(
+          '当前状态不允许切换语音识别方式，请先结束录音/识别。',
+          'Cannot switch voice recognition method right now; finish recording or recognition first.',
+        ),
+      );
+      return;
+    }
+    showToast(
+      context,
+      L10n.t(
+        '已切换为「${voiceMethodTitle(method)}」，立即生效并记住。',
+        'Switched to "${voiceMethodTitle(method)}"; applied immediately and remembered.',
+      ),
+    );
   }
 
   Future<void> _initBubbleState() async {
@@ -651,11 +728,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
   @override
   void dispose() {
     _diagTimer?.cancel();
+    _voiceFlow?.dispose();
+    _voiceFlow = null;
     widget.store.removeListener(_onStoreChanged);
     super.dispose();
   }
 
   void _onStoreChanged() {
+    final conn = widget.store.connState;
+    if (conn != _voiceConnState) {
+      final becameConnected = conn == 'connected';
+      _voiceConnState = conn;
+      // 设置页常驻 IndexedStack；连接建立后现取一次语音能力，避免停留在启动时
+      // 的 fail-closed 快照。
+      if (becameConnected) unawaited(_refreshVoiceSettings());
+    }
     if (mounted) setState(() {});
   }
 
@@ -1608,6 +1695,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             onTap: () => widget.onReconfigure(),
           ),
+        ]),
+        _card(L10n.t('语音识别方式', 'Voice input method'), [
+          if (_voiceSettingsLoading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: Center(
+                child: SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              ),
+            )
+          else if (_voiceFlow case final flow?)
+            VoiceMethodSettingsSection(
+              flow: flow,
+              onRefresh: _refreshVoiceSettings,
+              onSelect: _selectVoiceMethod,
+              cloudConsentGiven: _voiceCloudConsentGiven,
+            )
+          else
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Text(
+                L10n.t(
+                  '语音能力暂不可用；文字输入不受影响。',
+                  'Voice capability is unavailable; typing still works.',
+                ),
+                style: TextStyle(fontSize: 11, color: DshColors.ink3(context)),
+              ),
+            ),
         ]),
         // v3.1.2：推送通道自检（配置在电脑端 cordis.patch.yml 的 pushUrls）
         _card(L10n.t('通知', 'Notifications'), [

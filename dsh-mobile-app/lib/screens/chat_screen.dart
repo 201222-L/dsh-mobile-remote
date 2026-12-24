@@ -34,6 +34,12 @@ import '../theme.dart';
 import '../turn_navigation.dart';
 import '../turn_process.dart';
 import '../inline_path.dart';
+import '../voice_flow.dart';
+import '../voice_input.dart';
+import '../voice_native.dart';
+import '../voice_prefs.dart';
+import '../voice_settings.dart';
+import '../widgets/voice_input.dart';
 import '../pending_image_preview.dart';
 import '../turn_outline.dart';
 import '../turn_tail.dart';
@@ -520,6 +526,10 @@ class ChatScreen extends StatefulWidget {
   /// issue #60 R06：仅测试注入（TTL 行为需要可控时钟/短 TTL）；生产用默认缓存。
   final TurnTailSummaryCache? changedSummaryCache;
 
+  /// 语音输入测试注入（生产用 MethodChannel 实现 + SharedPreferences 偏好）。
+  final VoicePlatform? voicePlatform;
+  final VoicePrefs? voicePrefs;
+
   /// 首屏自动补拉历史（默认开）。测试若刻意验证“初次 50 条部分轮次”可关掉。
   final bool autoFillFirstScreen;
 
@@ -530,6 +540,8 @@ class ChatScreen extends StatefulWidget {
     required this.onTitleChanged,
     this.apiClient,
     this.gitReadApi,
+    this.voicePlatform,
+    this.voicePrefs,
     this.gitControllerFactory,
     this.changedSummaryCache,
     this.autoFillFirstScreen = true,
@@ -543,8 +555,13 @@ class ChatScreen extends StatefulWidget {
 /// 不用永久空缓存，避免旧宿主/临时故障导致技能菜单一直缺失。
 Duration slashSkillsUnavailableTtl = const Duration(seconds: 30);
 
-class _ChatScreenState extends State<ChatScreen> {
+class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final _inputCtrl = _SlashHighlightController();
+  // 语音输入（flow 只在页面存活期间存在；音频只在其内存里）。
+  VoiceFlow? _voiceFlow;
+  VoiceFlow? _voiceFlowPending;
+  String? _voiceSessionAtStart;
+  int _voiceEpochAtStart = 0;
   // issue #97：菜单在输入框上方/composer 外；用 composer 位置计算可用最大高度。
   final _composerKey = GlobalKey();
   double? _bodyMaxHeight;
@@ -1258,6 +1275,9 @@ class _ChatScreenState extends State<ChatScreen> {
       if (draft.isNotEmpty) _inputCtrl.text = draft;
     }
     _inputCtrl.addListener(_onDraftChanged);
+    // 语音能力/方式偏好异步就绪后再显示入口；失败静默隐藏按钮。
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_initVoiceFlow());
     _syncSlashHighlightCatalog();
     if (widget.initialSend != null && widget.initialSend!.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback(
@@ -1367,6 +1387,15 @@ class _ChatScreenState extends State<ChatScreen> {
     _queueEditCtrl.dispose();
     _slashScroll.dispose();
     _inputCtrl.removeListener(_onDraftChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    final activeVoice = _voiceFlow;
+    final pendingVoice = _voiceFlowPending;
+    _voiceFlow = null;
+    _voiceFlowPending = null;
+    activeVoice?.dispose();
+    if (pendingVoice != null && !identical(pendingVoice, activeVoice)) {
+      pendingVoice.dispose();
+    }
     _scrollCtrl.removeListener(_onScrollTick);
     widget.store.removeChatListener(_handleEvent); // v2.7.2 review(M1)
     widget.store.removeListener(_onStoreChanged);
@@ -6819,6 +6848,8 @@ class _ChatScreenState extends State<ChatScreen> {
                               Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
+                                  // 语音状态条（录音/识别/准备/等待决定）
+                                  _voiceStatusCard(),
                                   // 第一层：输入框（独占最宽）
                                   Row(
                                     children: [
@@ -6929,6 +6960,8 @@ class _ChatScreenState extends State<ChatScreen> {
                                         ),
                                       ),
                                       const SizedBox(width: 8),
+                                      // 语音输入入口（录音中同位置变「停止」）。
+                                      _voiceMicButton(),
                                       // 上下文窗口占用视觉（对齐 PC 端）：数据齐全显示百分比，
                                       // 缺数据时显示「上下文 --」。命中区由 composer Stack 的
                                       // 44×44 覆盖层提供，避免把输入行撑到 44dp。
@@ -7045,6 +7078,279 @@ class _ChatScreenState extends State<ChatScreen> {
   /// v2.8.0：权限名省略显示（"Danger Full Access" → "Danger Full…"）。
   String _shortPerm(String perm) =>
       perm.length > 14 ? '${perm.substring(0, 13)}…' : perm;
+
+  // ── ：语音输入接线（Audio/转写只在内存；不发送、不落盘） ──
+
+  Future<void> _initVoiceFlow() async {
+    final flow = VoiceFlow(
+      api: _api,
+      platform: widget.voicePlatform ?? const MethodChannelVoicePlatform(),
+      prefs: widget.voicePrefs ?? const VoicePrefs(),
+    );
+    _voiceFlowPending = flow;
+    flow.onTranscript = _onVoiceTranscript;
+    flow.onFailure = _onVoiceFailure;
+    try {
+      await flow.init();
+    } catch (_) {
+      // 能力/偏好读取失败：入口不显示，文字输入不受影响。
+      if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
+      flow.dispose();
+      return;
+    }
+    if (!mounted) {
+      if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
+      flow.dispose();
+      return;
+    }
+    if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
+    setState(() => _voiceFlow = flow);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 契约：切后台/息屏立即停录并进入等待决定，绝不后台上传。
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      final flow = _voiceFlow;
+      // starting（catalog/权限/原生启动 await 中）也要立即失效，否则 await 返回后
+      // 仍会开麦并在后台自动识别（复审 P1）。
+      if (flow != null) unawaited(flow.handleAppLifecycle(false));
+    } else if (state == AppLifecycleState.resumed) {
+      final flow = _voiceFlow;
+      if (flow != null) unawaited(flow.handleAppLifecycle(true));
+    }
+  }
+
+  void _onVoiceFailure(VoiceReason reason) {
+    if (!mounted) return;
+    final text = voiceReasonText(reason);
+    if (text.isNotEmpty) showToast(context, text);
+  }
+
+  /// 识别结果：会话/连接代未变才插入光标/选区；**不发送**。
+  void _onVoiceTranscript(VoiceTranscript transcript) {
+    if (!mounted) return;
+    final sid = _mySessionId;
+    if (sid == null ||
+        !voiceTranscriptStillValid(
+          capturedSessionId: _voiceSessionAtStart,
+          currentSessionId: sid,
+          capturedConnectionEpoch: _voiceEpochAtStart,
+          currentConnectionEpoch: _api.connectionEpoch,
+        )) {
+      showToast(
+        context,
+        L10n.t(
+          '会话已切换，识别结果已丢弃。',
+          'Session changed; the transcript was discarded.',
+        ),
+      );
+      return;
+    }
+    final text = transcript.text;
+    if (text.isEmpty) {
+      showToast(context, L10n.t('没有识别到内容。', 'No speech recognized.'));
+      return;
+    }
+    final selection = _inputCtrl.selection;
+    final edited = applyTranscriptToDraft(
+      draft: _inputCtrl.text,
+      selectionStart: selection.baseOffset < 0 ? 0 : selection.start,
+      selectionEnd: selection.baseOffset < 0 ? 0 : selection.end,
+      transcript: text,
+    );
+    _inputCtrl.value = TextEditingValue(
+      text: edited.text,
+      selection: TextSelection.collapsed(offset: edited.cursor),
+    );
+    widget.store.saveDraft(sid, edited.text);
+    // 发送仍是用户点现有发送按钮：语音从不调用 /api/send。
+  }
+
+  Future<void> _onVoiceTap() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    if (flow.isRecording) {
+      await flow.stop();
+      return;
+    }
+    if (flow.phase != VoiceUiPhase.idle) return;
+    // 跨会话守卫：录音开始时捕获会话 + 连接代。
+    _voiceSessionAtStart = _mySessionId;
+    _voiceEpochAtStart = _api.connectionEpoch;
+    var outcome = await flow.start(languageTag: _voiceLanguageTag());
+    if (!mounted) return;
+    if (outcome == VoiceStartOutcome.needsCloudConsent) {
+      final agreed = await showVoiceCloudConsent(context);
+      if (!agreed || !mounted) return;
+      await flow.acceptCloudConsent();
+      if (!mounted) return;
+      outcome = await flow.start(languageTag: _voiceLanguageTag());
+      if (!mounted) return;
+    }
+    switch (outcome) {
+      case VoiceStartOutcome.started:
+      case VoiceStartOutcome.needsCloudConsent:
+        break;
+      case VoiceStartOutcome.needsPreparation:
+        showToast(
+          context,
+          L10n.t(
+            '电脑端模型尚未准备好，请到「设置 → 语音识别方式」准备模型。',
+            'The host model is not ready; prepare it in Settings → Voice input method.',
+          ),
+        );
+        break;
+      case VoiceStartOutcome.permissionDenied:
+        showToast(context, voiceReasonText(VoiceReason.permissionDenied));
+        break;
+      case VoiceStartOutcome.permissionPermanentlyDenied:
+        showToast(
+          context,
+          L10n.t(
+            '麦克风权限已被拒绝，请在系统设置中开启。',
+            'Microphone permission denied; enable it in system settings.',
+          ),
+        );
+        unawaited(flow.platform.openAppSettings());
+        break;
+      case VoiceStartOutcome.cloudNotConfigured:
+        showToast(context, voiceReasonText(VoiceReason.credentialsMissing));
+        break;
+      case VoiceStartOutcome.unavailable:
+        showToast(
+          context,
+          flow.method == VoiceMethod.system
+              ? L10n.t(
+                  '手机没有可用的系统语音识别服务，请改用电脑端识别。',
+                  'No usable system speech recognition service; use computer recognition instead.',
+                )
+              : flow.method == VoiceMethod.hostLocal
+                  // ：区分「未启用 / 待重启 / 服务缺失」，给下一步动作。
+                  ? voiceHostLocalStateText(voiceHostLocalStateForReason(
+                      flow.capabilities
+                              .providerOf(VoiceMethod.hostLocal)
+                              ?.reason ??
+                          '',
+                    ))
+                  : voiceReasonText(VoiceReason.methodUnavailable),
+        );
+        break;
+      case VoiceStartOutcome.abortedByBackground:
+        // 启动途中被切后台/取消：什么都不启动，也不提示（避免打扰）。
+        break;
+      case VoiceStartOutcome.busy:
+      case VoiceStartOutcome.failed:
+        final text = voiceReasonText(flow.reason);
+        if (text.isNotEmpty) showToast(context, text);
+        break;
+    }
+  }
+
+  String _voiceLanguageTag() => L10n.lang == 'en' ? 'en-US' : 'zh-CN';
+
+  Future<void> _onVoiceRetry() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    if (flow.hasRetainedClip) {
+      await flow.retryRetained();
+      return;
+    }
+    // 系统方式没有可重试的同段音频：丢弃旧状态后重新录音。
+    await flow.discard();
+    await _onVoiceTap();
+  }
+
+  /// ：失败卡片上的「改用电脑端」——**持久化**切到电脑端本地识别，
+  /// 并提示重新录音（不自动开麦、不自动上传）。设置页通过同一份偏好同步显示。
+  Future<void> _useComputerInstead() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    // 当前处于 awaitingDecision（可能还有保留段）：先丢弃本段，再切换方式。
+    await flow.discard();
+    if (!mounted) return;
+    final changed = await flow.chooseMethod(VoiceMethod.hostLocal);
+    if (!mounted) return;
+    if (!changed) {
+      showToast(
+        context,
+        L10n.t('暂时无法切换识别方式，请稍后重试。', 'Cannot switch method right now; try again shortly.'),
+      );
+      return;
+    }
+    final availability = flow.capsFor(VoiceMethod.hostLocal);
+    if (availability == VoiceAvailability.unavailable) {
+      showToast(
+        context,
+        L10n.t(
+          '已切换到电脑端本地识别，但电脑端语音服务当前不可用：请检查电脑端连接与语音服务。',
+          'Switched to computer recognition, but the host speech service is unavailable. Check the connection and speech service.',
+        ),
+      );
+      return;
+    }
+    if (availability == VoiceAvailability.needsPreparation) {
+      showToast(
+        context,
+        L10n.t(
+          '已切换到电脑端本地识别；模型尚未准备好，请到「设置 → 语音识别方式」准备模型。',
+          'Switched to computer recognition; the model is not ready. Prepare it in Settings → Voice input method.',
+        ),
+      );
+      return;
+    }
+    showToast(
+      context,
+      L10n.t(
+        '已切换到电脑端本地识别，请重新录音。',
+        'Switched to computer recognition; record again.',
+      ),
+    );
+  }
+
+  /// ：复制失败诊断（纯文本；不含音频/转写文本/令牌/路径）。
+  Future<void> _copyVoiceDiagnostics() async {
+    final details = _voiceFlow?.failureDetails;
+    if (details == null) return;
+    await Clipboard.setData(ClipboardData(text: voiceDiagnosticText(details)));
+    if (!mounted) return;
+    showToast(context, L10n.t('诊断信息已复制。', 'Diagnostics copied.'));
+  }
+
+  Widget _voiceMicButton() {
+    final flow = _voiceFlow;
+    if (flow == null) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: flow,
+      builder: (context, _) => VoiceMicButton(
+        flow: flow,
+        enabled: _mySessionId != null,
+        onTap: _onVoiceTap,
+      ),
+    );
+  }
+
+  Widget _voiceStatusCard() {
+    final flow = _voiceFlow;
+    if (flow == null) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: flow,
+      builder: (context, _) => VoiceStatusCard(
+        flow: flow,
+        onRetry: _onVoiceRetry,
+        onStopRecording: () => flow.stop(),
+        // 录音中取消必须走 flow.cancel()：它会 abortRecording/cancelSystemRecognition，
+        // 否则原生还在采集（discard 只清 Dart 侧状态）。
+        onCancelRecording: () => flow.cancel(),
+        onDiscard: () => flow.discard(),
+        onCancelPrepare: () => flow.cancelPrepare(),
+        onUseComputer: _useComputerInstead,
+        onCopyDiagnostics: _copyVoiceDiagnostics,
+      ),
+    );
+  }
 
   /// v2.8.0：斜杠命令菜单（对齐 PC 端 command menu）——列出命令。
   /// issue #25：裸命令（无 input，如 /compact）点选即执行；需要参数的命令仍只填入输入框。

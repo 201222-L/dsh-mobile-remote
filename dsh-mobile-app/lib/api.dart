@@ -17,6 +17,7 @@ import 'git_models.dart';
 import 'turn_outline.dart';
 import 'context_stats.dart';
 import 'host_settings.dart';
+import 'voice_input.dart';
 
 /// issue #94：/workspace-image 返回的图片字节。
 class WorkspaceImageData {
@@ -259,6 +260,27 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   /// 宿主是否在手机离线时仍创建（接管）待办条目；旧宿主未声明 → null。
   bool? get holdOfflineTakeover => holdCapabilities?.offlineTakeover;
 
+  /// 宿主语音能力只读投影（fail-closed）。
+  /// 旧插件不下发/字段缺失 → supported=false，系统方式由手机侧独立判定。
+  VoiceCapabilities voiceCapabilities = const VoiceCapabilities();
+
+  /// 宿主是否接受只读的语音失败诊断上报（`POST /voice/diagnostics`）。
+  /// 旧插件不下发 → false，App 只保留本地诊断卡与复制，不上报、不重试。
+  bool voiceDiagnosticsSupported = false;
+
+  /// `/voice/catalog` 最近一次失败码（成功/首次为空）。
+  /// 同一失败只在状态变化时记一条 WARN；重复失败降为 debug，避免日志刷屏。
+  String _voiceCatalogFailure = '';
+
+  /// 测试断言用：catalog 失败 WARN 的累计条数（状态未变化不加）。
+  int voiceCatalogWarnCount = 0;
+
+  /// 测试断言用：catalog 重复失败的 debug 条数（状态未变化时 +1）。
+  int voiceCatalogRepeatDebugCount = 0;
+
+  /// 当前 catalog 失败码（空 = 上次请求成功或尚未请求）；供测试/诊断使用。
+  String get voiceCatalogFailure => _voiceCatalogFailure;
+
   /// 统一解析 `capabilities.hold`（bootstrap 与 SSE hello 同判据、同形状）。
   ///
   /// 整项缺失 / 形状不符 → 清成 null（不能保留上一个宿主的旧值）；
@@ -267,6 +289,19 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     holdCapabilities = HoldCapabilities.tryParse(
       capabilities is Map ? capabilities['hold'] : null,
     );
+  }
+
+  /// 解析宿主语音能力位（bootstrap 与 SSE hello 同判据）；旧宿主缺失/异常 fail-closed。
+  void applyCapabilities(Object? capabilities) {
+    voiceCapabilities = VoiceCapabilities.fromJson(
+      capabilities is Map && capabilities['speech'] is Map
+          ? Map<String, dynamic>.from(capabilities['speech'] as Map)
+          : null,
+    );
+    voiceDiagnosticsSupported =
+        capabilities is Map &&
+        capabilities['voiceDiagnostics'] is Map &&
+        (capabilities['voiceDiagnostics'] as Map)['supported'] == true;
   }
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
@@ -466,6 +501,9 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     toolCardsCapabilities = const ToolCardsCapabilities();
     turnTailCapabilities = const TurnTailCapabilities();
     holdCapabilities = null;
+    voiceCapabilities = const VoiceCapabilities();
+    voiceDiagnosticsSupported = false;
+    _voiceCatalogFailure = '';
     fileRangeSupported = false;
     releaseUpdatesSupported = false;
     pairedAppBuild = null;
@@ -592,6 +630,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     );
     // 待办等待上限能力位；旧宿主缺失/形状不符 → null（等价旧行为）。
     applyHoldCapabilities(capabilities);
+    // 语音能力（fail-closed）；旧插件缺失 / 字段异常 → supported=false。
+    applyCapabilities(capabilities);
   }
 
   /// 连接成功后收集电脑全部地址（/api/bootstrap 的 server.urls 含 Tailscale/ZeroTier 等虚拟网段 IP）。
@@ -647,6 +687,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
   Future<Map<String, dynamic>> getJson(
     String path, {
     Duration timeout = const Duration(seconds: 15),
+    bool logFailure = true,
   }) async {
     final epoch = connectionEpoch;
     try {
@@ -656,7 +697,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
       if (epoch != connectionEpoch) throw ApiException('连接已切换', code: 'connection-changed');
       return _decode(res);
     } catch (e) {
-      AppLog.instance.log('GET $path 失败: $e');
+      if (logFailure) AppLog.instance.log('GET $path 失败: $e');
       rethrow;
     }
   }
@@ -2084,6 +2125,96 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi {
     } catch (_) {
       return null;
     }
+  }
+
+  // ── 语音输入（云端/本地识别共用宿主 API；手机永不持有 Key） ──
+  /// `GET /api/voice/catalog`：权威能力/上限/准备状态（每次现取，不缓存）。
+  ///
+  /// 失败（旧宿主没有端点 / 无 speech 服务）时返回 fail-closed 的
+  /// [VoiceCapabilities]（`supported:false`），调用方据此诚实降级，不静默换方式。
+  Future<VoiceCapabilities> voiceCatalog() async {
+    try {
+      // 失败日志由 _noteVoiceCatalogFailure 按状态变化去重，不再每次请求都记录。
+      final d = await getJson('/api/voice/catalog', logFailure: false);
+      final caps = VoiceCapabilities.fromJson(d);
+      if (caps.supported) {
+        _clearVoiceCatalogFailure();
+      } else {
+        _noteVoiceCatalogFailure(caps.reason);
+      }
+      return caps;
+    } on ApiException catch (e) {
+      // 鉴权失败必须冒泡（否则会被误当成"宿主没语音服务"）；其余按 fail-closed 处理。
+      if (e.status == 401) rethrow;
+      final code = e.code ?? 'voice-unavailable';
+      _noteVoiceCatalogFailure(code);
+      return VoiceCapabilities(reason: code);
+    } catch (_) {
+      _noteVoiceCatalogFailure('voice-unavailable');
+      return const VoiceCapabilities(reason: 'voice-unavailable');
+    }
+  }
+
+  /// 同一 catalog 失败只在状态变化时记一条日志；重复失败只计数（避免刷屏）。
+  void _noteVoiceCatalogFailure(String code) {
+    if (_voiceCatalogFailure == code) {
+      voiceCatalogRepeatDebugCount += 1;
+      AppLog.instance.log('GET /api/voice/catalog 仍不可用: $code');
+      return;
+    }
+    _voiceCatalogFailure = code;
+    voiceCatalogWarnCount += 1;
+    AppLog.instance.log('GET /api/voice/catalog 失败: $code');
+  }
+
+  /// 恢复可用：只在确实从失败态切换时记一条日志。
+  void _clearVoiceCatalogFailure() {
+    if (_voiceCatalogFailure.isEmpty) return;
+    final previous = _voiceCatalogFailure;
+    _voiceCatalogFailure = '';
+    AppLog.instance.log('GET /api/voice/catalog 已恢复（之前: $previous）');
+  }
+
+  /// `POST /api/voice/prepare`：**用户确认后**才调用（join-or-start，宿主拥有准备）。
+  Future<Map<String, dynamic>> voicePrepare(String providerId) =>
+      postJson('/api/voice/prepare', {'providerId': providerId});
+
+  /// `POST /api/voice/prepare/cancel`：显式取消准备（轮询停止 ≠ 取消）。
+  Future<Map<String, dynamic>> voicePrepareCancel(String providerId) =>
+      postJson('/api/voice/prepare/cancel', {'providerId': providerId});
+
+  /// `POST /api/voice/diagnostics`：把一条**已白名单化**的失败摘要交给宿主日志。
+  /// 只读、best-effort：调用方只在能力位为真时调用，并吞掉所有异常。
+  Future<void> voiceDiagnosticReport(Map<String, dynamic> body) async {
+    await postJson(
+      '/api/voice/diagnostics',
+      body,
+      timeout: const Duration(seconds: 8),
+    );
+  }
+
+  /// `POST /api/voice/transcribe`：一次请求 = 一次调用（云端按秒计费，重试再次计费）。
+  ///
+  /// 只传 `providerId` + 规范 WAV base64；语言由宿主默认 `auto` 决定。
+  /// 失败抛 [ApiException]（`code` 是宿主稳定码，不含音频/Key/上游原文）。
+  Future<VoiceTranscript> voiceTranscribe({
+    required String providerId,
+    required String audioBase64,
+    Duration timeout = const Duration(seconds: 180),
+  }) async {
+    final d = await postJson('/api/voice/transcribe', {
+      'providerId': providerId,
+      'audioBase64': audioBase64,
+    }, timeout: timeout);
+    return VoiceTranscript(
+      text: d['text']?.toString() ?? '',
+      audioSeconds: (d['audioSeconds'] is num)
+          ? (d['audioSeconds'] as num).toDouble()
+          : 0,
+      inferenceSeconds: (d['inferenceSeconds'] is num)
+          ? (d['inferenceSeconds'] as num).toDouble()
+          : 0,
+    );
   }
 
   /// SSE 全量帧流（session/event + agent/status + hello），不做会话过滤。
