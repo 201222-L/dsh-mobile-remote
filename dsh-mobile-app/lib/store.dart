@@ -2046,6 +2046,9 @@ class AppStore extends ChangeNotifier {
           : const ToolCardsCapabilities();
       // 待办等待上限能力位（bootstrap 与 hello 同判据、同形状）。
       api.applyHoldCapabilities(capabilities);
+      // 语音能力位（bootstrap 与 hello 同判据；hello 是当前连接权威，缺失字段清 false，
+      // 避免新宿主升级/回退到旧宿主时残留上一个连接的 speech/voiceDiagnostics）。
+      api.applyCapabilities(capabilities);
       _emitChatEvent(ChatEvent(type: '_capabilities', data: {}));
       _setConnState('connected');
       _catchup();
