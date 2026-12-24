@@ -26,6 +26,8 @@ class MainActivity : FlutterActivity() {
     private var keepAliveChannel: MethodChannel? = null
     private var credentialsChannel: MethodChannel? = null
     private var downloadBridge: DownloadBridge? = null
+    // 语音输入原生桥（`dsh/voice` + `dsh/voice_events`）
+    private var voiceBridge: VoiceBridge? = null
     // v3.1.2（csborbbnc 反馈）：系统文件选择器（ACTION_OPEN_DOCUMENT）结果回传暂存
     private var pendingPick: MethodChannel.Result? = null
     private val pickFileRequestCode = 2001
@@ -59,6 +61,8 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         downloadBridge = DownloadBridge(this, flutterEngine)
+        // 语音通道（命令 + 事件）在引擎就绪时注册；权限回调由本 Activity 转发。
+        voiceBridge = VoiceBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsh/update").setMethodCallHandler { call, result ->
             if (call.method != "install") {
                 result.notImplemented()
@@ -352,11 +356,30 @@ class MainActivity : FlutterActivity() {
         super.onStop()
         downloadBridge?.foreground = false
         FloatingBubbleService.onAppVisibilityChanged(false)
+        // 切后台立刻停麦克风（不后台录音、不后台上传）；已采字节留给 Dart 决定。
+        voiceBridge?.onAppBackground()
+    }
+
+    /** 麦克风权限回调（RECORD_AUDIO）；其余 requestCode 交回系统处理。 */
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        val consumed = voiceBridge?.onRequestPermissionsResult(
+            requestCode,
+            permissions,
+            grantResults,
+        ) == true
+        if (consumed) return
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         downloadBridge?.close()
         downloadBridge = null
+        voiceBridge?.dispose()
+        voiceBridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
