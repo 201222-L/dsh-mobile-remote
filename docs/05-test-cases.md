@@ -377,6 +377,24 @@
 | 审批、提问与子代理 | 相同 eventId 重放只展示一次，不同 ID 同内容仍各自可答。离线容量逐出有结算。中断子代理时若新接口缺少父会话参数，须先核验父子关系。 |
 | 多账号与图片 | 停用账号不发起额度请求。非活动 Codex 账号不显示虚构额度。图片扩展名不符时只接受受支持的真实图片内容。 |
 
+### F-45 语音宿主 API（`/voice/*`，自动化）
+
+> 仅宿主端行为；移动端入口、麦克风权限、系统识别服务与真实云端计费由后续 App 接入另行真机验收。测试全部使用假 speech/controller/credentials/fetch/profileContext 与合成 WAV，**不得使用真实 Key、真实录音或外部网络**。
+
+| 项目 | 内容 |
+|---|---|
+| 前置 | 启用插件；`speechToText`/`speechController` 按场景注入或缺失；`credentials` 用假实现；无需真实 DeepSeek Key |
+| 能力位 | `GET /m/api/bootstrap` 与 SSE `hello` 都含 `speech`（`{supported,reason,maxAudioBytes,maxDurationSeconds,providers[]}`，无服务 fail-closed）与 `voiceDiagnostics {version:1,supported:true}`；旧宿主/无服务场景不伪造可用 |
+| catalog | 有语音服务：返回 `ok:true`、录音上限、WAV 格式、白名单 provider 投影（无 URL/Key/路径/原始错误）；`configured` 只反映 Key 存在性且 Key 不进入响应；`downloading` 进度/`setupEstimate` 仅在形状合法且齐备时出现 |
+| catalog 无 `speechToText` | 云端 provider 仍出现在可用子集（云端/provider 解耦）；host-local 为 `available:false` 占位，`reason` 按 profile bundle 状态区分 `voice-input-bundle-disabled` / `voice-input-bundle-pending-restart` / `speech-service-missing`；不泄露 profile 路径/package.json 内容；无 controller 且无静态 provider → `503 speech-service-missing` |
+| prepare / cancel | 显式 `providerId`：prepare 走 `speechController.prepare`（join-or-start，响应回读 provider）；云端/不可准备 → `400 provider-not-preparable`；未知 provider → `400 unknown-provider`；cancel 走 `cancelPreparation`，超时 → `504 cancel-timeout`；catalog/transcribe 不隐式准备；断开连接不等同取消 |
+| transcribe 校验 | 显式 provider 必须属于 roster；非法/非规范 base64、非 16 kHz 单声道 PCM16 WAV、**解码后音频字节 > `maxAudioBytes`** → `400 invalid-audio`；超时长 → `400 audio-too-long`；带 `content-length` 超端点体限 → `413 audio-too-large`；无 `content-length`/chunked 由读取器按同一体限拦截 → `413 payload-too-large`；适配器层编码后 `audioBase64` 超端点体限 → `413 audio-too-large`（HTTP 读取器先拦截时见上一条）；体限公式 `min(16MiB,max(8MiB,ceil(maxAudioBytes*4/3)+8192))`；`language` 非法/不被接受 → `400 unknown-provider` |
+| transcribe 执行 | 准备阶段非 ready/standby → `409 provider-unprepared`；并发 >2 → `409 busy`；无 `speechController` 时仅云端可直连（fake fetch）；本地仍 `503 speech-service-missing`；成功只返回 `{ok,text,audioSeconds,inferenceSeconds}`；失败不自动重试/不切换 provider |
+| 云端 provider | fake fetch 断言 URL `https://api.deepseek.com/v1/tools/asr`、POST、multipart `file`（`speech.wav`/`audio/wav`）、Authorization 仅放 Key；上游 400/401/403/413/408/429/503/504/5xx 映射稳定码；输出 text/duration；Key 不出现在响应/日志/错误 message |
+| 诊断 | `POST /voice/diagnostics` 仅接受固定白名单；未知键/类型不符/超长 → 400；请求体 >4 KiB（含 `content-length` 预检，以及无 `content-length`/chunked 由读取器拦截）→ `413 payload-too-large`；60 s 最多 10 条且 2 s 间隔 → 429 + `Retry-After`；成功只写一行脱敏日志 `{ok:true,logged:true}`；不接受音频/转写文本/Key/路径/自由文本；logger 抛错 → 503；非 POST → 405 |
+| 鉴权/方法/边界 | 无凭证 → 401；错误 Host → 403；非目录方法 → 405；未知 `/voice/*` → 404；不提供 configure/send/附件/会话事件；无音频落盘/SSE/会话写入 |
+| 自动化覆盖 | `test/voice-capabilities.test.mjs`、`test/voice-adapter.test.mjs`、`test/voice-cloud-provider.test.mjs`、`test/voice-endpoints.test.mjs`、`test/voice-diagnostics-endpoint.test.mjs`、`test/voice-bundle-status.test.mjs`；运行 `npm test`（含其它既有测试）；不依赖真实设备/Key/网络 |
+
 ## 3. 安全测试用例
 
 ### S-01 Host 校验
