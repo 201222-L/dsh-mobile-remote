@@ -24,10 +24,11 @@ const docs = await readFile(new URL("../docs/09-compatibility.md", import.meta.u
 const EXPECTED_COUNTS = {
 	"0.1.2-rc.1": 74, "0.2.2-rc.5": 158, "0.2.3-alpha.3": 167,
 	"0.2.3-alpha.4": 168, "0.3.0-rc.1": 170, "0.3.0-rc.4": 172,
+	"0.4.0-alpha.1": 175, "0.4.0-rc.1": 175,
 };
 const SUPPORTED = Object.keys(EXPECTED_COUNTS);
 
-test("端点夹具：六代宿主端点条数与事实表一致，且与文档支持矩阵同步", () => {
+test("端点夹具：各代宿主端点条数与事实表一致，且与文档支持矩阵同步", () => {
 	assert.deepEqual(Object.keys(fixture).sort(), [...SUPPORTED].sort());
 	for (const version of SUPPORTED) {
 		assert.equal(fixture[version].length, EXPECTED_COUNTS[version], `${version} 端点条数变化 → 夹具过期，需按文件头方法重新生成`);
@@ -36,6 +37,16 @@ test("端点夹具：六代宿主端点条数与事实表一致，且与文档�
 		// 夹具与文档互为防过期：新增/删除支持版本时两处必须同时更新
 		assert.equal(docs.includes(version), true, `docs/09-compatibility.md 必须声明支持 ${version}`);
 	}
+});
+
+test("0.4.0 端点变化：均移除 session/page，rc.1 将 session/search 换为 session/searchStream", () => {
+	for (const version of ["0.4.0-alpha.1", "0.4.0-rc.1"]) {
+		assert.equal(fixture[version].includes("session/page"), false, `${version} 不应再有 session/page`);
+	}
+	assert.equal(fixture["0.4.0-alpha.1"].includes("session/search"), true);
+	assert.equal(fixture["0.4.0-alpha.1"].includes("session/searchStream"), false);
+	assert.equal(fixture["0.4.0-rc.1"].includes("session/search"), false);
+	assert.equal(fixture["0.4.0-rc.1"].includes("session/searchStream"), true);
 });
 
 test("端点契约：每个候选序列在每一代受支持宿主里都至少有一个端点存在", () => {

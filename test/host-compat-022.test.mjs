@@ -58,11 +58,19 @@ test('declared DSH peer range and lock agree with supported host releases', () =
       for (const version of ['0.3.0-0', '0.3.0-alpha.1', '0.3.0-rc.1', '0.3.0-rc.4', '0.3.0']) {
         assert.equal(satisfies(version), true, `${name}@${version} must be installable (${mode})`);
       }
-      // 边界必须在两种模式下都拒绝：宿主用 includePrerelease 判定，若只写 `<0.4.0`
-      // 会放行 0.4.0-rc.1 / 0.4.0-0；`<=0.3.0` 才能同时挡住 prerelease 与 stable。
-      for (const version of ['0.3.1-rc.1', '0.3.1', '0.4.0-0', '0.4.0-rc.1', '0.4.0']) {
+      // DSH 0.4.0：裸上界 `<=0.4.0` 收纳 0.4.0 稳定版与 0.3.x 稳定版；
+      // 0.4.0 预发布由显式 `>=0.4.0-0 <0.4.0` 分支收纳（npm 默认语义不会用裸
+      // stable 上界匹配预发布，但宿主 includePrerelease 模式会）。
+      for (const version of ['0.4.0-0', '0.4.0-alpha.1', '0.4.0-alpha.3', '0.4.0-rc.1', '0.4.0', '0.3.1']) {
+        assert.equal(satisfies(version), true, `${name}@${version} must be installable (${mode})`);
+      }
+      // 上界保护：0.4.1 与 0.5.0（含预发布）在两种模式下都必须拒绝。
+      for (const version of ['0.4.1-rc.1', '0.4.1', '0.5.0-rc.1', '0.5.0']) {
         assert.equal(satisfies(version), false, `${name} must reject ${version} (${mode})`);
       }
+      // 裸上界 `<=0.4.0` 的副作用：npm 默认模式仍拒 0.3.1 预发布；
+      // 宿主 includePrerelease 模式会放行（与 0.2.4 预发布同理），见 docs/09-compatibility.md。
+      assert.equal(satisfies('0.3.1-rc.1'), options?.includePrerelease === true, `${name} 0.3.1-rc.1 (${mode})`);
     }
   }
   assert.equal(semver.satisfies('3.19.0', manifest.peerDependencies['@deepseek-ai/schemastery']), true);

@@ -25,11 +25,13 @@
 | **DSH 0.2.3-alpha.4 端点迁移** | 上游把 `session/modelCatalog` 改名为 `models/catalog`（`0.2.3-alpha.4` 起旧名被删）。插件按 **ADR 0017** 以「候选序列 + 探测回退」适配：`session.models` 依次尝试 `session/modelCatalog`（旧名优先）与 `models/catalog`，**只有** `gateway/invocation-unavailable` 才换下一个候选，进程内只缓存正解。模型目录迁移涉及的三版端点表为`0.2.2-rc.5`（158 条，旧名）、`0.2.3-alpha.3`（167 条，旧名）、`0.2.3-alpha.4`（168 条，新名），夹具 `test/fixtures/host-endpoints.json` 与 `test/host-compat-023-*` 在 `node --test` 里钉住「每代宿主每个候选序列至少有一个端点存在」。离线契约覆盖，真宿主端到端未在本仓库 CI 覆盖（需 Node `^24.22.3 \|\| >=26.13.1`）。 |
 | **移动端路由准入（`webServer.register` 的 `auth`）** | DSH `0.2.3` 起命名路由的默认准入门槛是 `required`，手机端没有浏览器 Cookie/Peer，`/m/api/*` 与 `/m/qr.png` 会在宿主层被 401（纯文本 `unauthorized`，不是插件的 JSON 错误）。插件给这两条路由显式声明 `auth: "anonymous"`，准入交回插件自身（Host 白名单 / 访问口令 / 跨站校验 / 登录限流 / `qr.png` 回环围栏全不变）；`0.2.2-rc.5` 的 `register()` 只做 `Map.set`、忽略该字段，旧宿主行为不变 |
 
-**Remote 接口核对**覆盖 0.1.2-rc.1、0.2.2-rc.5、0.2.3-alpha.3、0.2.3-alpha.4、0.3.0-rc.1、0.3.0-rc.4。分别从官方 npm 包提取 74、158、167、168、170、172 个端点名，测试检查插件使用的每组候选名。此项仅验证端点存在性。子代理列表走宿主目录，中断从旧版 `interruptByParent` 适配至新版 `interruptByUser`，新版调用前逐次校验父子关系。
+**Remote 接口核对**覆盖 0.1.2-rc.1、0.2.2-rc.5、0.2.3-alpha.3、0.2.3-alpha.4、0.3.0-rc.1、0.3.0-rc.4、0.4.0-alpha.1、0.4.0-rc.1。分别从官方 npm 包提取 74、158、167、168、170、172、175、175 个端点名，测试检查插件使用的每组候选名。此项仅验证端点存在性。子代理列表走宿主目录，中断从旧版 `interruptByParent` 适配至新版 `interruptByUser`，新版调用前逐次校验父子关系。0.4.0-alpha.1 与 0.4.0-rc.1 均移除 `session/page`，rc.1 另将 `session/search` 换为 `session/searchStream`；插件不引用这些端点。
 
-**安装兼容范围**由 package.json 的四个 DSH peer 与锁文件共同声明。npm 解析预发布版本需要显式区间，因此保留 0.2.0 至 0.2.3 各自的预发布分支，另加 `>=0.3.0-0 <0.3.0`。宿主加载器启用 `includePrerelease`。两种模式均接受 0.2.2-rc.5、0.2.3-alpha.4 和 0.3.0-rc.4，均以 `<=0.3.0` 为上界，拒绝 0.3.1 及其预发布版。版本范围只决定安装资格，具体功能按能力探测。
+**安装兼容范围**由 package.json 的四个 DSH peer 与锁文件共同声明。npm 解析预发布版本需要显式区间，因此保留 0.2.0 至 0.2.3 各自的预发布分支，以及 `>=0.3.0-0 <0.3.0` 与 `>=0.4.0-0 <0.4.0`。宿主加载器启用 `includePrerelease`。两种模式均接受 0.2.2-rc.5、0.2.3-alpha.4、0.3.0-rc.4 与 0.4.0 全形态（`0.4.0-0` / alpha / rc / stable），上界放宽到 `<=0.4.0`，拒绝 0.4.1 与 0.5.0（含预发布）。裸上界副作用：`0.3.1` 等 0.3.x 稳定版被顺带接受；npm 默认模式仍拒 `0.3.1-rc.1`，但宿主 `includePrerelease` 模式会放行 0.3.1 预发布（与 0.2.4 预发布同理）。这些取舍由 `test/host-compat-022.test.mjs` 与 `test/host-compat-030-capabilities.test.mjs` 在两种模式下逐项断言。版本范围只决定安装资格，具体功能按能力探测。
 
-DSH 0.3.0-rc.4 的 npm 包要求 Node.js `^24.22.3 || >=26.13.1`。桌面版使用随包提供的运行时。
+DSH 0.3.0 与 0.4.0 系列的 npm 包要求 Node.js `^24.22.3 || >=26.13.1`。桌面版使用随包提供的运行时。
+
+`0.4.0-alpha.1` 与 `0.4.0-rc.1` 已在隔离 profile 验证 bootstrap、会话创建/列表、模型目录、子代理列表、设置读取与合成审批路径；`0.4.0-rc.1` 另通过实机验证。
 
 ### 1.1 本轮内核核对（2026-12-23）
 
