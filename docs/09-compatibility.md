@@ -33,6 +33,10 @@ DSH 0.3.0 与 0.4.0 系列的 npm 包要求 Node.js `^24.22.3 || >=26.13.1`。�
 
 `0.4.0-alpha.1` 与 `0.4.0-rc.1` 已在隔离 profile 验证 bootstrap、会话创建/列表、模型目录、子代理列表、设置读取与合成审批路径；`0.4.0-rc.1` 另通过实机验证。
 
+**DSH 0.4 工作区路径派生**：DSH 0.4 的 `Workspace` 实体不再带 `path`（只有 `id`/`defaultEnvironmentId`/`title`/`sessionIds` 等）。插件新增 `lib/workspace/workspace-path.js` 统一解析：`workspacePathOf` 优先旧字段 `w.path`（非空字符串，兼容 DSH 0.3/旧 fixture），否则调用 `registry.environments.mainDirectory(w.defaultEnvironmentId)`；缺字段、非字符串、空串或调用异常一律返回空串 fail-closed，`workspaceRootsOf` 返回去重非空 roots 并跳过异常条目，`workspaceListOf` 投影 `{id,path,title,sessionIds}`。宿主所有相关消费者改用该 helper：`/m/api/workspaces`、`POST /m/api/sessions` 默认 cwd 与 resolve/create 后的 cwd 规范化/attach、无 session `POST /m/api/files/upload` 默认目录、`/m/api/workspace-image` 与 consent、`lib/git-read-service.js` 与 `lib/git-read-bundled-provider.js` 的授权 roots；只统计 `workspaceRegistry.list().length` 的诊断计数保持不变。
+
+`/m/api/workspaces` 对异常/缺失环境仍保留条目 `id/path/title/sessionIds`，但 `path` 为空串（不伪造）；非对象条目跳过。所有授权边界不变：仍以派生 roots 做 realpath/containment、图片 consent 与 fail-closed，不新增授权根。App 防御：`workspacePath` 不保存空串，空路径不匹配选中；缺/空 `path` 条目仍可显示标题、按 `sessionIds` 归属会话，但抽屉不可点/不打勾、筛选 chip 不高亮不误选；`refreshWorkspaces` 不再匹配任何有效 path 时回退「全部」，不清其它会话/状态；新建会话默认目录与目录选择器跳过/禁用缺、空 path（仅非空 path 回调，避免空 cwd）。该部分由 `test/workspace-path-040.test.mjs` 与 `dsh-mobile-app/test/workspace_path_040_test.dart` 覆盖。
+
 ### 1.1 本轮内核核对（2026-12-23）
 
 在各自独立的 Windows Web profile 中运行官方 npm 版 DSH，使用 Node.js 24.22.3。先安装指定内核，再以 npm `--strict-peer-deps` 安装当前插件包。两组均使用隔离目录、回环地址、临时口令和本地模拟的 Messages 服务，不使用真实模型账号。
