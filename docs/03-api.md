@@ -338,6 +338,8 @@
 | GET/HEAD | `/m/api/host-settings` | 电脑端设置只读投影（固定白名单 + 三层脱敏，`writable` 恒为 `false`） |
 | GET/HEAD | `/m/api/skills` | 技能目录（只读；按会话 cwd 列举 user-invocable 技能，目录缺失降级为 `unavailable`） |
 
+> **工作区路径（DSH 0.4）**：`GET /m/api/workspaces` 每个条目返回 `{id, path, title, sessionIds}`。DSH 0.4 的 Workspace 实体不带 `path`，路径由 `registry.environments.mainDirectory(defaultEnvironmentId)` 派生；旧版宿主优先读取 `path`（非空字符串）。无法解析时 `path` 返回空串（不伪造），仍保留标题与 `sessionIds`。新会话默认 cwd、无 session 上传默认目录、图片/consent/Git 工作区鉴权共用同一派生 roots，授权边界不变；越界仍返回 403。
+
 > **路径风格约定（v3.1.1，issue #5）**：`GET /m/api/directories?path=`、`POST /m/api/directories {path}` 与
 > `POST /m/api/sessions {cwd}` 的路径允许按客户端平台习惯传分隔符（Windows `\` / WSL·Linux·macOS `/`）；
 > 服务端会归一化为**当前平台**分隔符后读盘/建夹/建会话（旧版 App 在 WSL 上拼出的 `/\home` 也能命中真实目录）。

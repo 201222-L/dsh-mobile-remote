@@ -212,8 +212,8 @@ test("观察接口仍参与 turnOutline 判定（0.3 形状也不能绕过）", 
 });
 
 // 宿主 dsh-app-boot 用 `{includePrerelease:true}` 校验 peer，因此这里与
-// host-compat-022 一样覆盖两种模式：0.3.0 全形态接受，0.3.1/0.4.0（含预发布）拒绝。
-test("peer 范围双模式：0.3.0 接受、0.3.1/0.4.0 拒绝（宿主 includePrerelease 语义）", async () => {
+// host-compat-022 一样覆盖两种模式：0.3.0/0.4.0 全形态接受，0.4.1/0.5.0（含预发布）拒绝。
+test("peer 范围双模式：0.3.0/0.4.0 接受、0.4.1/0.5.0 拒绝（宿主 includePrerelease 语义）", async () => {
 	const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 	const peerLock = JSON.parse(await readFile(new URL("../package-lock.json", import.meta.url), "utf8"))
 		.packages[""].peerDependencies;
@@ -227,10 +227,10 @@ test("peer 范围双模式：0.3.0 接受、0.3.1/0.4.0 拒绝（宿主 includeP
 		assert.equal(range, peerLock[name], `${name} manifest/lock differ`);
 		for (const [mode, options] of [["default", undefined], ["includePrerelease", { includePrerelease: true }]]) {
 			const satisfies = (version) => semver.satisfies(version, range, options);
-			for (const version of ["0.3.0-0", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.0"]) {
+			for (const version of ["0.3.0-0", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.0", "0.4.0-0", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0"]) {
 				assert.equal(satisfies(version), true, `${name}@${version} must be accepted (${mode})`);
 			}
-			for (const version of ["0.3.1-rc.1", "0.3.1", "0.4.0-0", "0.4.0-rc.1", "0.4.0"]) {
+			for (const version of ["0.4.1-rc.1", "0.4.1", "0.5.0-rc.1", "0.5.0"]) {
 				assert.equal(satisfies(version), false, `${name} must reject ${version} (${mode})`);
 			}
 		}

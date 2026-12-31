@@ -13,10 +13,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakeGateway } from "./lib/fake-gateway.mjs";
+
+const hostEndpoints = JSON.parse(await readFile(new URL("./fixtures/host-endpoints.json", import.meta.url), "utf8"));
 
 const CONFIG = {
 	path: "/m",
@@ -188,6 +190,25 @@ function harness({ endpoints = {}, withAgent = true, installAnchor } = {}) {
 		dispose,
 	};
 }
+
+// 0.4.0-rc.1：移除 session/page，并把 session/search 换为 session/searchStream。
+// 插件不引用这些端点；用该版本完整端点表作白名单，验证列会话与模型目录不依赖旧端点。
+test("0.4.0-rc.1 形状：无 session/page、session/search 时列会话与模型目录仍成功", async () => {
+	const endpoints = Object.fromEntries(hostEndpoints["0.4.0-rc.1"].map((name) => [name, {}]));
+	endpoints["models/catalog"] = modelsDir();
+	const h = harness({ endpoints });
+	try {
+		const sessions = await request(h.route, "/m/api/sessions");
+		assert.equal(sessions.status, 200, JSON.stringify(sessions.body));
+		const catalog = await h.catalog();
+		assert.equal(catalog.status, 200, JSON.stringify(catalog.body));
+		assert.equal(catalog.body.models.some((model) => model.id === "deepseek-flash"), true, JSON.stringify(catalog.body));
+		assert.equal(h.countOf("session/page"), 0);
+		assert.equal(h.countOf("session/search"), 0);
+	} finally {
+		h.dispose?.();
+	}
+});
 
 // ── 案例 1：alpha.4 形状（只有新名 models/catalog）───────────────────────────
 test("alpha.4 形状：只导出 models/catalog 时目录/建会话/诊断全部走新名", async () => {

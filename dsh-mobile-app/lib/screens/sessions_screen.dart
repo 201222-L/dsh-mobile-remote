@@ -187,17 +187,12 @@ class _SessionsScreenState extends State<SessionsScreen>
                   children: [
                     _FilterChip(
                       label: L10n.t('全部', 'All'),
-                      selected: store.workspacePath == null,
+                      selected: !store.hasWorkspaceSelection,
                       onTap: () => store.setWorkspace(null),
                     ),
                     for (final w in store.workspaces) ...[
                       const SizedBox(width: 8),
-                      _FilterChip(
-                        label: (w['title'] as String?) ?? (w['path'] as String? ?? ''),
-                        // v3.1.1(issue #5)：原始路径做展示，规范化后与 workspacePath（归一存储）匹配
-                        selected: store.workspacePath == AppStore.normPath(w['path'] as String? ?? ''),
-                        onTap: () => store.setWorkspace(w['path'] as String?),
-                      ),
+                      _workspaceChip(store, w),
                     ],
                   ],
                 ),
@@ -207,26 +202,29 @@ class _SessionsScreenState extends State<SessionsScreen>
         // 活跃 / 已归档 筛选（计数与可见条数同源：都来自过滤后的列表）
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
-          child: Row(
-            children: [
-              _FilterChip(
-                label: '${L10n.t('活跃', 'Active')} ${active.length}',
-                selected: !_showArchived,
-                onTap: () => setState(() {
-                  _showArchived = false;
-                  _syncIndicator();
-                }),
-              ),
-              const SizedBox(width: 8),
-              _FilterChip(
-                label: '${L10n.t('已归档', 'Archived')} ${archived.length}',
-                selected: _showArchived,
-                onTap: () => setState(() {
-                  _showArchived = true;
-                  _syncIndicator();
-                }),
-              ),
-            ],
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _FilterChip(
+                  label: '${L10n.t('活跃', 'Active')} ${active.length}',
+                  selected: !_showArchived,
+                  onTap: () => setState(() {
+                    _showArchived = false;
+                    _syncIndicator();
+                  }),
+                ),
+                const SizedBox(width: 8),
+                _FilterChip(
+                  label: '${L10n.t('已归档', 'Archived')} ${archived.length}',
+                  selected: _showArchived,
+                  onTap: () => setState(() {
+                    _showArchived = true;
+                    _syncIndicator();
+                  }),
+                ),
+              ],
+            ),
           ),
         ),
         if (_showArchived && archived.isEmpty)
@@ -289,6 +287,25 @@ class _SessionsScreenState extends State<SessionsScreen>
                 ),
         ),
       ],
+    );
+  }
+
+  /// 工作区筛选 chip。缺/空 path 的条目可显示标题，但不可选中。
+  Widget _workspaceChip(AppStore store, Map<String, dynamic> w) {
+    final rawPath = w['path'];
+    final path = rawPath is String ? rawPath : '';
+    final hasPath = path.isNotEmpty;
+    final rawTitle = w['title'];
+    final label = rawTitle is String && rawTitle.isNotEmpty
+        ? rawTitle
+        : (hasPath ? path : L10n.t('工作区', 'Workspace'));
+    // v3.1.1(issue #5)：原始路径做展示，规范化后与 workspacePath（归一存储）匹配
+    return _FilterChip(
+      label: label,
+      selected: hasPath &&
+          store.hasWorkspaceSelection &&
+          store.workspacePath == AppStore.normPath(path),
+      onTap: hasPath ? () => store.setWorkspace(path) : () {},
     );
   }
 }
